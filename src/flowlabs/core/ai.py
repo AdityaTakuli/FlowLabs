@@ -26,7 +26,7 @@ from typing import Any
 
 from flowlabs import __version__
 
-from . import ai_project, datasets, plugins, sources, sql, vault
+from . import ai_bi, ai_project, datasets, plugins, sources, sql, vault
 from .util import UserError
 from .workspace import Workspace
 
@@ -552,10 +552,11 @@ CHAT_TURNS = 16  # the last messages sent again with each question
 CHAT_CHARS = 6000  # of one message
 CONTEXT_CHARS = 12000  # of what the page shows
 MAX_CELLS = 2000  # one answer writes at most this many cells
-ACTION_KINDS = ("sql", "cells", "project")
+ACTION_KINDS = ("sql", "cells", "project", "dashboard")
 
 CHAT_SYSTEM = """You are the assistant inside FlowLabs, a desktop app for data: a SQL editor for datasets and databases, \
-Sheets (spreadsheets with Excel's formulas), and no-code machine learning projects. You sit in a panel beside what \
+Sheets (spreadsheets with Excel's formulas), dashboards of charts, and no-code machine learning projects. You sit \
+in a panel beside what \
 the user is working on and you can change it for them.
 
 Answer with JSON only: {{"message": "...", "actions": [...]}}.
@@ -563,7 +564,7 @@ Answer with JSON only: {{"message": "...", "actions": [...]}}.
 say in one or two sentences what you changed and why. Never paste the SQL or cell values again in the message: the \
 actions show them.
 - actions: the changes to make, or [] when you only answer. Each action has every field: \
-{{"type": "sql", "cells" or "project", "sql": "", "run": false, "sheet": "", "start": "", "values": [], \
+{{"type": "sql", "cells", "project" or "dashboard", "sql": "", "run": false, "sheet": "", "start": "", "values": [], \
 "change": "", "stage": "", "op": "", "item": "", "params_json": "", "target": "", "metric": ""}}; fill the ones \
 its type uses and leave the others empty.
 {abilities}
@@ -589,6 +590,7 @@ and/or "metric" = one of the metrics listed) and "train" (train every enabled mo
 is a JSON object as text, such as "{{\"n_estimators\": 400}}", using only the setting names listed for that step \
 or model; leave settings out to keep their defaults. Use real column names from the data. Prefer a few changes \
 that answer the request over rebuilding the whole pipeline, and say what each change is for.""",
+    "dashboard": ai_bi.ABILITY,
 }
 
 ACTION_SCHEMA = {
@@ -679,7 +681,7 @@ def _actions(raw: Any, can: set[str]) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     cells = 0
     for item in raw if isinstance(raw, list) else []:
-        if not isinstance(item, dict) or item.get("type") not in can or item.get("type") == "project":
+        if not isinstance(item, dict) or item.get("type") not in can or item.get("type") in ("project", "dashboard"):
             continue
         if item["type"] == "sql":
             query = str(item.get("sql") or "").strip()
@@ -703,7 +705,8 @@ def _actions(raw: Any, can: set[str]) -> list[dict[str, Any]]:
 
 
 def _parse_chat(answer: str, can: set[str], project: dict[str, Any] | None = None,
-                packages: dict[str, Any] | None = None) -> dict[str, Any]:  # fmt: skip
+                packages: dict[str, Any] | None = None, ws: Workspace | None = None,
+                dashboard: dict[str, Any] | None = None) -> dict[str, Any]:  # fmt: skip
     """The model's {"message", "actions"}; a reply in plain text is the message, and a ```sql block
     in it is the query to put in the editor."""
     parsed = _json_object(answer)
@@ -711,6 +714,8 @@ def _parse_chat(answer: str, can: set[str], project: dict[str, Any] | None = Non
         found = _actions(parsed.get("actions"), can)
         if "project" in can:
             found += ai_project.actions(parsed.get("actions"), project, packages or {})
+        if "dashboard" in can and ws is not None:
+            found += ai_bi.actions(ws, parsed.get("actions"), dashboard)
         return {"message": str(parsed.get("message") or "").strip(), "actions": found}
     text = answer.strip()
     actions: list[dict[str, Any]] = []
@@ -725,7 +730,7 @@ def _parse_chat(answer: str, can: set[str], project: dict[str, Any] | None = Non
 def chat(ws: Workspace, messages: list[dict[str, Any]], view: str = "", context: str = "",
          can: list[str] | None = None, dataset_id: str | None = None,
          connection_id: str | None = None, project: dict[str, Any] | None = None,
-         packages: dict[str, Any] | None = None) -> dict[str, Any]:  # fmt: skip
+         packages: dict[str, Any] | None = None, dashboard: dict[str, Any] | None = None) -> dict[str, Any]:  # fmt: skip
     """One turn of the AI panel: {"message", "actions", "model", "provider"}."""
     provider, key = _usable(ws)
     turns = _turns(messages)
@@ -733,9 +738,14 @@ def chat(ws: Workspace, messages: list[dict[str, Any]], view: str = "", context:
     if not isinstance(project, dict):
         project = None
         abilities.discard("project")
+    if not isinstance(dashboard, dict):
+        dashboard = None
+        abilities.discard("dashboard")
     parts = [context.strip()[:CONTEXT_CHARS]] if context.strip() else []
     if project is not None and "project" in abilities:
         parts.append(ai_project.describe(project, packages or {}))
+    if dashboard is not None and "dashboard" in abilities:
+        parts.append(ai_bi.describe(ws, dashboard))
     dialect = "DuckDB (like PostgreSQL)"
     if dataset_id or connection_id or "sql" in abilities:
         try:
@@ -753,7 +763,7 @@ def chat(ws: Workspace, messages: list[dict[str, Any]], view: str = "", context:
     model = _model(ws, provider)
     answer = _ask(provider, key, model, _base_url(ws, provider), [{"role": "system", "content": system}, *turns],
                   schema=CHAT_SCHEMA, max_tokens=4000)  # fmt: skip
-    reply = _parse_chat(answer, abilities, project, packages)
+    reply = _parse_chat(answer, abilities, project, packages, ws, dashboard)
     if not reply["message"] and not reply["actions"]:
         said = " ".join(answer.split())[:200]
         raise UserError(

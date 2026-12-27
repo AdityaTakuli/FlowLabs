@@ -45,11 +45,16 @@ function useChart(min = 260) {
   return [ref, Boolean(seen || reduced), Boolean(reduced), width] as const;
 }
 
-/** Doto has no clear decimal point: numbers keep their digits in Doto and separators in the text face. */
-export function dotted(text: string): ReactNode {
-  const parts = text.split(/([.,:%/−-])/);
-  if (parts.length === 1) return text;
-  return parts.map((part, i) => (i % 2 ? <span key={i} className="dot-sep">{part}</span> : part));
+/** A big number with its unit (k, M, %, ms…) set smaller beside it: "1.2M" reads as 1.2 and then M. */
+export function figure(text: string): ReactNode {
+  const match = /^(.*\d)(\s?(?:[kKMBT]|%|ms|s|×))$/.exec(text);
+  if (!match) return text;
+  return (
+    <>
+      {match[1]}
+      <span className="figure-unit">{match[2]!.trim()}</span>
+    </>
+  );
 }
 
 function smooth(points: [number, number][]): string {
@@ -85,12 +90,12 @@ export function CountUp({ value, format = (v: number) => fmt(v), className }: { 
   if (value === null || value === undefined || !Number.isFinite(value)) return <span className={className}>–</span>;
   return (
     <span ref={ref} className={className}>
-      {dotted(format(shown ? current : 0))}
+      {figure(format(shown ? current : 0))}
     </span>
   );
 }
 
-/** The DeerFlow-style dotted ring: a share (0 to 1) lit in the signal colour, a number in the middle. */
+/** A dotted ring: a share (0 to 1) lit in the signal colour, a number in the middle. */
 export function Ring({ value, label, display, size = 150, dots = 64 }: { value: number; label?: string; display: ReactNode; size?: number; dots?: number }) {
   const [ref, shown, reduced] = useShown<SVGSVGElement>();
   const share = Math.max(0, Math.min(1, value));
@@ -118,7 +123,7 @@ export function Ring({ value, label, display, size = 150, dots = 64 }: { value: 
       })}
       <foreignObject x={0} y={c - 26} width={size} height={56}>
         <div style={{ textAlign: "center", lineHeight: 1 }}>
-          <div className="dots-face" style={{ fontSize: size * 0.2 }}>
+          <div className="figure" style={{ fontSize: size * 0.2 }}>
             {display}
           </div>
           {label && <div className="faint" style={{ fontSize: 11, marginTop: 6 }}>{label}</div>}

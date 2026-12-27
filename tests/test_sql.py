@@ -421,3 +421,10 @@ def test_the_ai_panel_rpc(engine, monkeypatch):
     answer = engine.call("ai.chat", {"messages": [{"role": "user", "content": "hi"}], "view": "Home"})
     assert answer["message"] == "Hello." and answer["provider"] == "Groq"
     assert "Current view: Home" in seen["messages"][0]["content"]
+
+
+def test_columns_of_the_same_name_from_a_connection(engine, shop):
+    saved = engine.call("sql.connection_save", {"connection": {"kind": "sqlite", "database": str(shop)}})
+    result = engine.call("sql.run", {"sql": "select a.city, b.city, a.amount from orders a join orders b on a.id = b.id",
+                                     "connection_id": saved["id"]})  # fmt: skip
+    assert result["columns"] == ["city", "city", "amount"] and result["rows"][0][:2] == ["Pune", "Pune"]

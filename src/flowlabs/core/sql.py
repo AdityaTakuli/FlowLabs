@@ -527,19 +527,20 @@ def _plain_values(frame: pd.DataFrame) -> pd.DataFrame:
     import datetime as dt
     import decimal
 
-    for column in frame.columns:
-        if frame[column].dtype != object:
+    for index in range(frame.shape[1]):  # by position: two columns may share a name (select a.id, b.id)
+        column = frame.iloc[:, index]
+        if column.dtype != object:
             continue
-        values = frame[column].dropna()
+        values = column.dropna()
         if values.empty:
             continue
         kinds = set(values.map(type))
         if kinds <= {decimal.Decimal, int, float}:
-            frame[column] = pd.to_numeric(frame[column].map(lambda v: None if v is None else float(v)))
+            frame.isetitem(index, pd.to_numeric(column.map(lambda v: None if v is None else float(v))))
         elif kinds <= {dt.date, dt.datetime, pd.Timestamp}:
-            frame[column] = pd.to_datetime(frame[column], errors="coerce")
+            frame.isetitem(index, pd.to_datetime(column, errors="coerce"))
         elif not kinds <= {str}:
-            frame[column] = frame[column].map(lambda v: v if v is None or isinstance(v, str) else str(v))
+            frame.isetitem(index, column.map(lambda v: v if v is None or isinstance(v, str) else str(v)))
     return frame
 
 
@@ -792,7 +793,7 @@ def run(
         return {"columns": [], "types": [], "rows": [], "total": 0, "truncated": False, "elapsed_ms": elapsed,
                 "message": message}  # fmt: skip
     frame.columns = [str(c) for c in frame.columns]
-    return {"columns": list(frame.columns), "types": [_pandas_type(frame[c]) for c in frame.columns],
+    return {"columns": list(frame.columns), "types": [_pandas_type(frame.iloc[:, i]) for i in range(frame.shape[1])],
             "rows": frame_rows(frame, len(frame)), "total": total, "truncated": total is None or total > len(frame),
             "elapsed_ms": elapsed, "message": None}  # fmt: skip
 

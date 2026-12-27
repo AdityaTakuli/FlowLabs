@@ -13,6 +13,7 @@ import { ChartWindow } from "./pages/ChartWindow";
 import { GuidePage } from "./pages/GuidePage";
 import { Databases } from "./pages/Databases";
 import { Sheets } from "./pages/Sheets";
+import { Dashboards } from "./pages/Dashboards";
 import type { Catalogue, EngineEvent, EngineInfo } from "./types";
 
 type Route =
@@ -20,6 +21,7 @@ type Route =
   | { page: "sql" }
   | { page: "databases" }
   | { page: "sheets"; workbook: string | null }
+  | { page: "dashboards"; dashboard: string | null }
   | { page: "guide"; topic: string }
   | { page: "chart"; project: string; chart: string; run?: string; model?: string }
   | { page: "project"; id: string; tab: Tab };
@@ -30,6 +32,7 @@ function readRoute(): Route {
   if (query.get("page") === "sql") return { page: "sql" };
   if (query.get("page") === "databases") return { page: "databases" };
   if (query.get("page") === "sheets") return { page: "sheets", workbook: query.get("workbook") };
+  if (query.get("page") === "dashboards") return { page: "dashboards", dashboard: query.get("dashboard") };
   if (query.get("page") === "guide") return { page: "guide", topic: query.get("topic") || "getting-started" };
   if (query.get("page") === "chart" && query.get("project") && query.get("chart"))
     return { page: "chart", project: query.get("project")!, chart: query.get("chart")!, run: query.get("run") ?? undefined, model: query.get("model") ?? undefined };
@@ -43,6 +46,10 @@ function writeRoute(route: Route, replace = false) {
   if (route.page === "sheets") {
     query.set("page", "sheets");
     if (route.workbook) query.set("workbook", route.workbook);
+  }
+  if (route.page === "dashboards") {
+    query.set("page", "dashboards");
+    if (route.dashboard) query.set("dashboard", route.dashboard);
   }
   if (route.page === "chart") {
     query.set("page", "chart");
@@ -212,6 +219,8 @@ export function App() {
             />
           ) : route.page === "sheets" ? (
             <Sheets key={route.workbook ?? "library"} goHome={() => navigate({ page: "home" })} workbookId={route.workbook} />
+          ) : route.page === "dashboards" ? (
+            <Dashboards key={route.dashboard ?? "library"} goHome={() => navigate({ page: "home" })} dashboardId={route.dashboard} />
           ) : route.page === "databases" ? (
             <Databases goHome={() => navigate({ page: "home" })} openProjects={() => navigate({ page: "home" })} />
           ) : route.page === "sql" ? (

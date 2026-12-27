@@ -1,7 +1,8 @@
 # Analyze: table, SQL and Ask AI
 
 Every project has an **Analyze** tab, between Data and Pipeline, for working with the data
-directly. It has two views, switched with the tabs at its top: **Table** and **SQL**.
+directly. Its views are switched with the tabs at its top: **Table**, **Explore** (charts built by
+dragging fields, see [Dashboards](guide:dashboards#explore-in-a-project)), **SQL** and **Sheet**.
 
 ## Table
 

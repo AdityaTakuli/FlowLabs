@@ -1,6 +1,6 @@
 // Analyze: work with the project's data directly. Table is the whole dataset as a grid (sort, search,
-// page through every row); SQL queries it, other datasets or a database, with Ask AI; Sheet is a
-// spreadsheet copy of it.
+// page through every row); Explore charts it (drag fields, then put the chart on a dashboard); SQL
+// queries it, other datasets or a database, with Ask AI; Sheet is a spreadsheet copy of it.
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useState } from "react";
 import { useApp } from "../context";
@@ -11,10 +11,12 @@ import type { SqlResult } from "../types";
 import type { ProjectApi } from "./ProjectPage";
 import { SqlWorkspace } from "./SqlWorkspace";
 import { ProjectSheet } from "./ProjectSheet";
+import { ExploreView } from "./ExploreTab";
 
-type View = "table" | "sql" | "sheet";
+type View = "table" | "explore" | "sql" | "sheet";
 const VIEWS: { id: View; label: string; icon: IconName }[] = [
   { id: "table", label: "Table", icon: "table" },
+  { id: "explore", label: "Explore", icon: "chart" },
   { id: "sql", label: "SQL", icon: "database" },
   { id: "sheet", label: "Sheet", icon: "edit" },
 ];
@@ -159,6 +161,14 @@ export function AnalyzeTab({ api }: { api: ProjectApi }) {
         <motion.div key={view} className="analyze-body" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: { duration: 0.1 } }} transition={{ duration: 0.18 }}>
           {view === "table" ? (
             <DataTable
+              api={api}
+              onOpenSql={(sql) => {
+                setSqlSeed(sql);
+                setView("sql");
+              }}
+            />
+          ) : view === "explore" ? (
+            <ExploreView
               api={api}
               onOpenSql={(sql) => {
                 setSqlSeed(sql);

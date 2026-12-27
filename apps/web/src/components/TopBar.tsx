@@ -138,8 +138,8 @@ export function TopBar({ children, actions, onHome, help }: { children?: ReactNo
   );
 }
 
-/** Projects | Sheets | Databases | Guide, as a pill switch whose thumb slides between the pages. */
-type Section = "projects" | "sheets" | "databases" | "guide";
+/** Projects | Sheets | Dashboards | Databases | Guide, as a pill switch whose thumb slides between the pages. */
+type Section = "projects" | "sheets" | "dashboards" | "databases" | "guide";
 
 export function SectionNav({ current, onProjects, onDatabases, onGuide }: { current: Section; onProjects: () => void; onDatabases?: () => void; onGuide?: () => void }) {
   const { openGuide } = useApp();
@@ -158,6 +158,10 @@ export function SectionNav({ current, onProjects, onDatabases, onGuide }: { curr
       {item("projects", "Projects", onProjects)}
       {item("sheets", <><Icon name="table" size={13} /> Sheets</>, () => {
         window.history.pushState(null, "", "?page=sheets");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      })}
+      {item("dashboards", <><Icon name="chart" size={13} /> Dashboards</>, () => {
+        window.history.pushState(null, "", "?page=dashboards");
         window.dispatchEvent(new PopStateEvent("popstate"));
       })}
       {item("databases", <><Icon name="server" size={13} /> Databases</>, goDatabases)}

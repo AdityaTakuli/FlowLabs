@@ -1,6 +1,7 @@
 // The guide's pages. The text lives in docs/guide/*.md at the top of the repository, so the same
 // files can feed the website later. "reference" is generated from the engine's catalogue.
 import code from "../../../../docs/guide/code.md?raw";
+import dashboards from "../../../../docs/guide/dashboards.md?raw";
 import data from "../../../../docs/guide/data.md?raw";
 import databases from "../../../../docs/guide/databases.md?raw";
 import engines from "../../../../docs/guide/engines.md?raw";
@@ -34,6 +35,7 @@ export const TOPICS: Topic[] = [
   topic("data", "Build a model", data),
   topic("sql", "Build a model", sql),
   topic("sheets", "Sheets", sheets),
+  topic("dashboards", "Dashboards", dashboards),
   topic("databases", "Databases", databases),
   topic("pipeline", "Build a model", pipeline),
   topic("code", "Build a model", code),

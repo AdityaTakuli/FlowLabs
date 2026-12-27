@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { MotionConfig } from "motion/react";
-// SF Pro where the system has it (macOS, iOS); Inter elsewhere. Doto for big numbers.
+// SF Pro where the system has it (macOS, iOS); Inter elsewhere. Doto only for the splash wordmark.
 import "@fontsource-variable/inter/index.css";
 import "@fontsource/doto/700.css";
 import "@fontsource/ibm-plex-mono/400.css";

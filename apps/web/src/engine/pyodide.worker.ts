@@ -135,7 +135,7 @@ scope.onmessage = async (message: MessageEvent) => {
     }
     await ready;
     if (type === "call") {
-      if (/^sql\.(run|save)$/.test(message.data.method)) await loadDuckdb();
+      if (/^(sql\.(run|save)|bi\.(fields|values|query|query_many)|dashboards\.add_chart)$/.test(message.data.method)) await loadDuckdb();
       let reply = call(message.data.method, message.data.params) as { error?: { message?: string } };
       if (reply.error?.message?.includes("openpyxl") && !excel) {
         // an Excel dataset read after a reload: fetch the reader once and try again

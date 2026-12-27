@@ -9,6 +9,7 @@ import { AiSettings } from "./AiSettings";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
 import { Spinner } from "./ui";
+import type { DashboardAction } from "../pages/dashboardAi";
 
 /** A change to a machine learning project, checked by the engine (core/ai_project.py). */
 export interface ProjectAction {
@@ -26,8 +27,9 @@ export interface ProjectAction {
 export type AiAction =
   | { type: "sql"; sql: string; run: boolean }
   | { type: "cells"; sheet: string; start: string; values: string[][] }
-  | ProjectAction;
-export type AiAbility = "sql" | "cells" | "project";
+  | ProjectAction
+  | DashboardAction;
+export type AiAbility = "sql" | "cells" | "project" | "dashboard";
 
 export interface AiTarget {
   /** What the panel says it is working on: "Query on Sales DB", "Sheet1 of Budget". */
@@ -42,6 +44,8 @@ export interface AiTarget {
     connection_id?: string | null;
     /** The project itself, so the assistant can name its steps and models and change them. */
     project?: unknown;
+    /** The dashboard (its tiles and charts), so the assistant can add and change charts. */
+    dashboard?: unknown;
   };
   /** Make the change; the result can take it back. */
   apply?: (action: AiAction) => AiApplied | Promise<AiApplied>;
@@ -130,6 +134,7 @@ function asTurn(item: Item): string {
     const verb = state === "undone" ? "(undone) " : state === "waiting" ? "(not applied yet) " : "";
     if (action.type === "sql") return `${verb}Put this query in the editor:\n\`\`\`sql\n${action.sql}\n\`\`\``;
     if (action.type === "project") return `${verb}${action.label}${Object.keys(action.params).length ? ` ${JSON.stringify(action.params).slice(0, 400)}` : ""}`;
+    if (action.type === "dashboard") return `${verb}${action.label}${action.chart ? ` ${JSON.stringify({ ...action.chart, source: action.chart.source.dataset_id }).slice(0, 500)}` : ""}`;
     return `${verb}Wrote ${actionArea(action)}${action.sheet ? ` on ${action.sheet}` : ""}: ${JSON.stringify(action.values).slice(0, 1500)}`;
   });
   return [item.text, ...done].filter(Boolean).join("\n\n");
@@ -324,6 +329,7 @@ function AiPanel({ onClose }: { onClose: () => void }) {
         dataset_id: seen.dataset_id ?? null,
         connection_id: seen.connection_id ?? null,
         project: page?.apply && page.can.includes("project") ? (seen.project ?? null) : null,
+        dashboard: page?.apply && page.can.includes("dashboard") ? (seen.dashboard ?? null) : null,
       });
       const id = nextId.current++;
       const actions: Applied[] = answer.actions.map((action) => ({
@@ -516,7 +522,7 @@ function AiPanel({ onClose }: { onClose: () => void }) {
         </div>
         <p className="faint tiny ai-privacy">
           Sent to {status?.provider_label ?? "the provider"}: your messages and what the page shows: table and column names with a few common values, the query and its errors, in Sheets the first rows
-          and the cells you select, and in a project its steps, models, settings and last scores.
+          and the cells you select, in a project its steps, models, settings and last scores, and on a dashboard its charts and your datasets' field names.
         </p>
       </form>
       {settings && status && (
@@ -555,15 +561,17 @@ function ActionCard({
         ? action.sql
         : action.type === "project"
           ? `${action.label}${Object.keys(action.params).length ? `\n${JSON.stringify(action.params, null, 2)}` : ""}`
-          : action.values.map((r) => r.join("\t")).join("\n");
+          : action.type === "dashboard"
+            ? `${action.label}${action.chart ? `\n${JSON.stringify(action.chart, null, 2)}` : ""}`
+            : action.values.map((r) => r.join("\t")).join("\n");
     void navigator.clipboard?.writeText(text).then(() => setCopied(true));
   };
   return (
     <div className={`ai-action ${state}`}>
       <div className="ai-action-head tiny">
-        <Icon name={action.type === "sql" ? "code" : action.type === "project" ? "layers" : "table"} size={12} />
+        <Icon name={action.type === "sql" ? "code" : action.type === "project" ? "layers" : action.type === "dashboard" ? "chart" : "table"} size={12} />
         <span>
-          {action.type === "sql" ? "Query" : action.type === "project" ? action.label : `${actionArea(action)}${action.sheet ? ` on ${action.sheet}` : ""}`}
+          {action.type === "sql" ? "Query" : action.type === "project" || action.type === "dashboard" ? action.label : `${actionArea(action)}${action.sheet ? ` on ${action.sheet}` : ""}`}
         </span>
         <span className="faint">{state === "applied" ? "· applied" : state === "undone" ? "· undone" : state === "failed" ? "· not applied" : ""}</span>
         <span className="spacer" />
@@ -575,6 +583,8 @@ function ActionCard({
         <pre className="ai-code">{action.sql}</pre>
       ) : action.type === "project" ? (
         <ProjectChange action={action} />
+      ) : action.type === "dashboard" ? (
+        <ChartChange action={action} />
       ) : (
         <div className="ai-cells">
           <table>
@@ -614,10 +624,44 @@ function ActionCard({
             </>
           ) : (
             <span className="faint tiny">
-              {action.type === "sql" ? "Open a SQL editor to use it." : action.type === "project" ? "Open the project to apply it." : "Open the workbook to apply it."}
+              {action.type === "sql" ? "Open a SQL editor to use it." : action.type === "project" ? "Open the project to apply it." : action.type === "dashboard" ? "Open the dashboard to apply it." : "Open the workbook to apply it."}
             </span>
           ))}
       </div>
+    </div>
+  );
+}
+
+/** A chart change in words: its type and fields, and fields left out because the data has none of that name. */
+function ChartChange({ action }: { action: DashboardAction }) {
+  const chart = action.chart;
+  if (!chart && !action.dropped.length) return null;
+  const ref = (r: { field: string; agg?: string | null; time?: string | null } | null | undefined) =>
+    r ? (r.field === "*" ? "rows" : r.agg ? `${r.agg.replace("_", " ")} of ${r.field}` : r.time ? `${r.time.replace(/_/g, " ")} of ${r.field}` : r.field) : null;
+  const rows: [string, string | null][] = chart
+    ? [
+        ["chart", chart.mark === "auto" ? "automatic" : chart.mark],
+        ["data", chart.source.label ?? chart.source.dataset_id ?? null],
+        ["x", ref(chart.x)],
+        ["y", chart.y.map(ref).join(", ") || null],
+        ["colour", ref(chart.color)],
+        ["size", ref(chart.size)],
+        ["filters", chart.filters.length ? chart.filters.map((f) => f.field).join(", ") : null],
+      ]
+    : [];
+  return (
+    <div className="ai-project">
+      {chart && (
+        <dl>
+          {rows.filter(([, v]) => v).map(([name, value]) => (
+            <div key={name}>
+              <dt>{name}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {action.dropped.length > 0 && <p className="faint tiny">Left out (not fields of this data): {action.dropped.join(", ")}</p>}
     </div>
   );
 }

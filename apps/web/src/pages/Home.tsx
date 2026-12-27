@@ -187,6 +187,7 @@ export function Home({ open }: { open: (id: string) => void }) {
               <StartLink icon="plus" label="New project" onClick={() => setCreating({})} />
               <StartLink icon="upload" label="Open a file" keys="Ctrl O" onClick={() => fileInput.current?.click()} />
               <StartLink icon="table" label="New sheet" onClick={() => goPage("sheets")} />
+              <StartLink icon="chart" label="New dashboard" onClick={() => goPage("dashboards")} />
               <StartLink icon="server" label="Connect a database" onClick={() => goPage("databases")} />
             </ul>
             <input ref={fileInput} type="file" accept={ACCEPT} hidden onChange={(e) => e.target.files?.[0] && setCreating({ file: e.target.files[0] })} />
