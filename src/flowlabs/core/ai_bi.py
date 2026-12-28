@@ -9,6 +9,7 @@ become distinct counts, and the chart must compile to a query before the panel o
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from . import bi, datasets
@@ -32,8 +33,15 @@ pie, heatmap, table or kpi. Bars and lines: a category or date on x, measures on
 kpi: measures on y only (a date on x adds a trend). pie: a category on x, one measure on y. heatmap: categories on x \
 and y, a measure on color. scatter: numbers on x and y without agg. Filters: {{"field", "op": "in" or "not_in", \
 "values": [...]}}, {{"field", "op": "range", "min", "max"}} or {{"field", "op": "contains", "value"}}. sort: \
-{{"key": "y0" or "x", "descending": true}}; limit keeps the top n categories. Prefer a few clear charts, give each a \
-short title, and say what each shows."""
+{{"key": "y0" or "x", "descending": true}}; limit keeps the top n categories. A chart may add calculated fields, \
+"calcs": [{{"name": "Margin", "formula": "sum([profit]) / sum([sales])"}}], then use them by name like any field. \
+Formulas write fields in [brackets] and text in 'quotes', with + - * / ^, comparisons, and/or/not, if(test, a, b), \
+round, abs, lower, upper, contains, left, right, year, month, datediff('day', [a], [b]), number(), text(). A formula \
+with sum/avg/min/max/count/countd/median is summed up already: put it on y without "agg". A number field may take \
+"format": {{"style": "percent"}} (0.25 shows as 25%), {{"style": "currency", "currency": "USD"}} or {{"style": \
+"number", "decimals": 1}}. Bars, lines, areas and scatter charts can draw lines across the values: "options": \
+{{"lines": [{{"kind": "average"}}, {{"kind": "value", "value": 50000, "label": "Target"}}]}}, where kind is average, \
+median, min, max or value. Prefer a few clear charts, give each a short title, and say what each shows."""
 
 
 def _source_fields(ws: Workspace, dataset_id: str | dict[str, Any]) -> list[bi.Field] | None:
@@ -60,6 +68,8 @@ def _ref_text(ref: Any) -> str:
     name = str(ref.get("field") or "")
     if name == bi.ROWS:
         return "count of rows"
+    if ref.get("agg") == bi.CALC:
+        return name
     if ref.get("agg"):
         return f"{ref['agg']}({name})"
     if ref.get("time"):
@@ -89,6 +99,15 @@ def _chart_text(chart: dict[str, Any], names: dict[str, str]) -> str:
     filters = chart.get("filters") or []
     if filters:
         parts.append(f"{len(filters)} filter{'s' if len(filters) > 1 else ''}")
+    lines = (chart.get("options") or {}).get("lines") if isinstance(chart.get("options"), dict) else None
+    if isinstance(lines, list) and lines:
+        parts.append("lines: " + ", ".join(
+            f"{line.get('label') or line.get('kind')}" + (f" at {line.get('value')}" if line.get("kind") == "value" else "")
+            for line in lines[:MAX_LINES] if isinstance(line, dict)
+        ))  # fmt: skip
+    calcs = [c for c in chart.get("calcs") or [] if isinstance(c, dict)]
+    if calcs:
+        parts.append("calcs: " + "; ".join(f"{c.get('name')} = {c.get('formula')}" for c in calcs[:10]))
     return f"“{_title(chart)}”, {chart.get('mark') or 'auto'} on {where}: {'; '.join(parts) or 'no fields'}"
 
 
@@ -142,6 +161,60 @@ def _raw_chart(raw: Any) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+FORMAT_STYLES = ("number", "percent", "currency")
+LINE_KINDS = ("average", "median", "min", "max", "value")
+MAX_LINES = 6  # spec.ts MAX_REF_LINES
+
+
+def _clean_lines(given: Any) -> list[dict[str, Any]]:
+    """Reference lines as the builder writes them (spec.ts RefLine): known kinds, a finite number for
+    a value of your own, a short label."""
+    out: list[dict[str, Any]] = []
+    for line in given if isinstance(given, list) else []:
+        if not isinstance(line, dict) or line.get("kind") not in LINE_KINDS or len(out) >= MAX_LINES:
+            continue
+        clean: dict[str, Any] = {"kind": line["kind"]}
+        if line["kind"] == "value":
+            value = line.get("value")
+            if isinstance(value, str):
+                try:
+                    value = float(value.replace(",", ""))
+                except ValueError:
+                    continue
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+                continue
+            clean["value"] = value
+        label = str(line.get("label") or "").strip()[:40]
+        if label:
+            clean["label"] = label
+        out.append(clean)
+    return out
+
+
+def _clean_options(given: Any) -> dict[str, Any]:
+    if not isinstance(given, dict):
+        return {}
+    options: dict[str, Any] = {k: bool(v) for k, v in given.items() if k in ("stacked", "percent", "horizontal", "donut")}
+    lines = _clean_lines(given.get("lines"))
+    if lines:
+        options["lines"] = lines
+    return options
+
+
+def _clean_format(given: Any) -> dict[str, Any] | None:
+    """A number format as the builder writes it (spec.ts NumberFormat), or None."""
+    if not isinstance(given, dict) or given.get("style") not in FORMAT_STYLES:
+        return None
+    out: dict[str, Any] = {"style": given["style"]}
+    decimals = given.get("decimals")
+    if isinstance(decimals, (int, float)) and not isinstance(decimals, bool) and 0 <= decimals <= 6:
+        out["decimals"] = int(decimals)
+    if given["style"] == "currency":
+        code = str(given.get("currency") or "USD").upper()
+        out["currency"] = code if len(code) == 3 and code.isalpha() else "USD"
+    return out
+
+
 def _clean_ref(
     given: Any, by_name: dict[str, bi.Field], dropped: list[str], measure: bool = False
 ) -> dict[str, Any] | None:
@@ -151,13 +224,16 @@ def _clean_ref(
         return None
     name = str(given.get("field") or "")
     agg = given.get("agg") if given.get("agg") in bi.AGGREGATES else None
+    number_format = _clean_format(given.get("format"))
     if name == bi.ROWS:
-        return {"field": bi.ROWS, "agg": "count"}
+        return {"field": bi.ROWS, "agg": "count", **({"format": number_format} if number_format else {})}
     field = by_name.get(name)
     if field is None:
         if name:
             dropped.append(name)
         return None
+    if field.aggregate:  # a calculation that is summed up already
+        return {"field": name, "agg": bi.CALC, **({"format": number_format} if number_format else {})}
     if measure and not agg:
         agg = "sum" if field.numeric else "avg" if field.type == "boolean" else "count_distinct"
     if agg in bi.NUMERIC_AGGS and not (field.numeric or field.type == "boolean"):
@@ -165,12 +241,16 @@ def _clean_ref(
     ref: dict[str, Any] = {"field": name}
     if agg:
         ref["agg"] = agg
+        if number_format:
+            ref["format"] = number_format
     else:
         time = given.get("time")
         if field.type == "date" and (time in bi.TIME_UNITS or time in bi.TIME_PARTS):
             ref["time"] = time
         if field.numeric and given.get("bin"):
             ref["bin"] = "auto" if given["bin"] == "auto" else given["bin"]
+        elif field.numeric and number_format:  # a number as it is (a scatter's axis)
+            ref["format"] = number_format
     return ref
 
 
@@ -186,17 +266,32 @@ def _clean_chart(
     tabular = {str(m["id"]): m for m in _tabular(ws)}
     if keep_query:
         new_source = {k: old_source[k] for k in ("connection_id", "dataset_id", "sql", "label") if old_source.get(k)}
-        fields = _source_fields(ws, new_source)
     elif dataset_id in tabular:
         new_source = {"dataset_id": dataset_id, "label": tabular[dataset_id].get("name"),
                       **({"table": old_source["table"]} if old_source.get("dataset_id") == dataset_id and old_source.get("table") else {})}  # fmt: skip
-        fields = _source_fields(ws, dataset_id)
     else:
         return None
-    if fields is None:
-        return None
-    by_name = {f.name: f for f in fields}
+    same_data = {k: v for k, v in new_source.items() if k != "label"} == {
+        k: v for k, v in old_source.items() if k in ("connection_id", "dataset_id", "sql", "table")
+    }
+    given_calcs = raw.get("calcs") if isinstance(raw.get("calcs"), list) else None
+    if given_calcs is None and fallback and same_data:  # a changed chart keeps its calculations
+        given_calcs = fallback.get("calcs") if isinstance(fallback.get("calcs"), list) else None
     dropped: list[str] = []
+    try:
+        src = bi._open(ws, new_source)
+    except UserError:
+        return None
+    try:
+        base = bi._fields(src)
+        made, broken = bi._calc_fields(src, base, given_calcs)
+    except UserError:
+        return None
+    finally:
+        src.close()
+    dropped += list(broken)
+    by_name = {f.name: f for f in [*base, *made]}
+    calcs = [{"name": f.name, "formula": f.formula} for f in made]
     given_y = raw.get("y")
     ys: list[Any] = given_y if isinstance(given_y, list) else [given_y] if given_y else []
     given_detail = raw.get("detail")
@@ -213,9 +308,10 @@ def _clean_chart(
         "filters": [],
         "sort": None,
         "limit": None,
-        "options": {k: bool(v) for k, v in (raw.get("options") or {}).items() if k in ("stacked", "percent", "horizontal", "donut")}
-        if isinstance(raw.get("options"), dict) else {},
+        "options": _clean_options(raw.get("options")),
     }  # fmt: skip
+    if calcs:
+        chart["calcs"] = calcs
     for given in raw.get("filters") or [] if isinstance(raw.get("filters"), list) else []:
         if not isinstance(given, dict) or str(given.get("field") or "") not in by_name:
             if isinstance(given, dict) and given.get("field"):
@@ -250,8 +346,8 @@ def _clean_chart(
 def _ref_label(ref: dict[str, Any]) -> str:
     """As the builder labels a field (spec.ts refLabel)."""
     name = str(ref.get("field") or "")
-    if name == bi.ROWS:
-        return "Rows"
+    if name == bi.ROWS or ref.get("agg") == bi.CALC:
+        return "Rows" if name == bi.ROWS else name
     if ref.get("agg") in bi.AGG_LABELS:
         return f"{bi.AGG_LABELS[ref['agg']]} of {name}"
     if ref.get("time") in bi.TIME_LABELS:

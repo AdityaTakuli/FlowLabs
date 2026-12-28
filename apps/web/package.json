@@ -1,12 +1,13 @@
 {
   "name": "flowlabs-web",
   "private": true,
-  "version": "0.5.8",
+  "version": "0.5.9",
   "type": "module",
   "scripts": {
     "pack-core": "node scripts/pack-core.mjs",
-    "dev": "node scripts/pack-core.mjs && vite",
-    "build": "node scripts/pack-core.mjs && tsc -p tsconfig.json --noEmit && vite build",
+    "dev": "node scripts/pack-core.mjs && vite build -c vite.share.config.ts && vite",
+    "build": "node scripts/pack-core.mjs && tsc -p tsconfig.json --noEmit && vite build -c vite.share.config.ts && vite build",
+    "build-share": "vite build -c vite.share.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },

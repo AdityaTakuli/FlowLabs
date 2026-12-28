@@ -176,7 +176,10 @@ def package_deb() -> Path | None:
     (root / "usr" / "bin" / "flowlabs-app").symlink_to("/opt/flowlabs/flowlabs")
     icon = root / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps"
     icon.mkdir(parents=True)
-    shutil.copy(ROOT / "packaging" / "icons" / "flowlabs.png", icon / "flowlabs.png")
+    shutil.copy(ROOT / "packaging" / "icons" / "flowlabs-256.png", icon / "flowlabs.png")
+    scalable = root / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps"
+    scalable.mkdir(parents=True)
+    shutil.copy(ROOT / "packaging" / "icons" / "flowlabs.svg", scalable / "flowlabs.svg")
     applications = root / "usr" / "share" / "applications"
     applications.mkdir(parents=True)
     (applications / "flowlabs.desktop").write_text(DESKTOP_ENTRY.format(exec="/opt/flowlabs/flowlabs", icon="flowlabs"))

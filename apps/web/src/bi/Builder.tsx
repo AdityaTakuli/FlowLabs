@@ -9,13 +9,19 @@ import { CodeEditor } from "../components/LazyCodeEditor";
 import { Notice, Spinner, Switch } from "../components/ui";
 import type { DatasetMeta, DbConnection, SourceKind } from "../types";
 import { BiChart } from "./BiChart";
+import { CalcEditor } from "./CalcEditor";
 import { FilterChip, NewFilterButton, newFilterFor } from "./FilterEditor";
 import { MarkGlyph, TypeGlyph } from "./glyphs";
 import { MenuItem, Popover } from "./Popover";
 import {
-  aggOptions, AGG_LABELS, autoTitle, drop, isNumeric, markProblem, MARKS, movePill, num, quickAdd, refLabel, refsOf, remove, resolveMark,
-  ROWS, SHELF_LABELS, TIME_LABELS, TIME_PARTS, TIME_TRUNCS, update, type ChartSource, type ChartSpec, type FieldInfo, type FieldRef, type Filter, type Mark, type Shelf,
+  aggOptions, AGG_LABELS, autoTitle, CURRENCIES, drop, fitCalcRefs, formatNumber, isNumeric, LINE_MARKS, markProblem, MARKS, MAX_REF_LINES, movePill, num, parseAmount, quickAdd, REF_KINDS, refLabel, refLineLabel, refsOf, remove, removeCalc, resolveMark,
+  ROWS, saveCalc, SHELF_LABELS, TIME_LABELS, TIME_PARTS, TIME_TRUNCS, update, type ChartSource, type ChartSpec, type FieldInfo, type FieldRef, type Filter, type Mark, type NumberFormat, type RefLine, type Shelf,
 } from "./spec";
+
+function withoutFormat(ref: FieldRef): FieldRef {
+  const { format: _format, ...rest } = ref;
+  return rest;
+}
 import { SnapshotNote } from "./SnapshotNote";
 import { useChartResult, useFields } from "./useBi";
 
@@ -32,6 +38,63 @@ function readDrag(event: React.DragEvent): Dragged | null {
 
 const hasDrag = (event: React.DragEvent) => event.dataTransfer.types.includes(DRAG);
 
+/** How a measure's numbers are written: automatic, a number, a percentage or money, with decimals. */
+function FormatPicker({ format, onChange }: { format?: NumberFormat | null; onChange: (format: NumberFormat | null) => void }) {
+  const style = format?.style ?? "auto";
+  const decimals = format?.decimals ?? null;
+  const make = (next: Omit<Partial<NumberFormat>, "style"> & { style?: NumberFormat["style"] | "auto" }): NumberFormat | null => {
+    const chosen = next.style ?? style;
+    if (chosen === "auto") return null;
+    const out: NumberFormat = { style: chosen };
+    const d = "decimals" in next ? next.decimals : decimals;
+    if (d !== null && d !== undefined) out.decimals = d;
+    if (chosen === "currency") out.currency = next.currency ?? format?.currency ?? "USD";
+    return out;
+  };
+  return (
+    <div className="bi-format">
+      <label className="bi-menu-input">
+        Numbers
+        <select value={style} onChange={(e) => onChange(make({ style: e.target.value as NumberFormat["style"] | "auto" }))} aria-label="Number format">
+          <option value="auto">Automatic</option>
+          <option value="number">Number</option>
+          <option value="percent">Percent</option>
+          <option value="currency">Money</option>
+        </select>
+      </label>
+      {style === "currency" && (
+        <label className="bi-menu-input">
+          Currency
+          <select value={format?.currency ?? "USD"} onChange={(e) => onChange(make({ currency: e.target.value }))} aria-label="Currency">
+            {CURRENCIES.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {style !== "auto" && (
+        <label className="bi-menu-input">
+          Decimals
+          <select value={decimals === null ? "auto" : String(decimals)} onChange={(e) => onChange(make({ decimals: e.target.value === "auto" ? null : Number(e.target.value) }))} aria-label="Decimals">
+            <option value="auto">Automatic</option>
+            {[0, 1, 2, 3, 4].map((d) => (
+              <option key={d} value={d}>
+                {d}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <span className="faint small bi-format-sample">
+        {style === "percent" ? "0.265 shows as " : "Shows as "}
+        {formatNumber(style === "percent" ? 0.2649 : 12345.678, format, false)}
+      </span>
+    </div>
+  );
+}
+
 function PillMenu({ spec, shelf, index, refItem, field, onChange, onFilter, close }: { spec: ChartSpec; shelf: Shelf; index: number; refItem: FieldRef; field?: FieldInfo; onChange: (spec: ChartSpec) => void; onFilter: (filter: Filter) => void; close: () => void }) {
   const set = (next: FieldRef) => {
     onChange(update(spec, shelf, index, next));
@@ -43,14 +106,17 @@ function PillMenu({ spec, shelf, index, refItem, field, onChange, onFilter, clos
     close();
   };
   const rows = refItem.field === ROWS;
+  const summed = Boolean(field?.aggregate);
   return (
     <div role="menu" className="bi-menu">
       <div className="bi-menu-head">{rows ? "Rows" : refItem.field}</div>
-      {refItem.agg ? (
+      {summed ? (
+        <p className="faint small bi-menu-note">A calculation that sums rows up: it is used as it is.</p>
+      ) : refItem.agg ? (
         <>
           {!rows &&
             aggOptions(field?.type).map((agg) => (
-              <MenuItem key={agg} active={refItem.agg === agg} onClick={() => set({ field: refItem.field, agg })}>
+              <MenuItem key={agg} active={refItem.agg === agg} onClick={() => set({ field: refItem.field, agg, ...(refItem.format ? { format: refItem.format } : {}) })}>
                 {AGG_LABELS[agg]}
               </MenuItem>
             ))}
@@ -114,6 +180,12 @@ function PillMenu({ spec, shelf, index, refItem, field, onChange, onFilter, clos
           </MenuItem>
         </>
       )}
+      {(refItem.agg || summed || (isNumeric(field?.type) && !refItem.bin)) && (
+        <>
+          <hr />
+          <FormatPicker format={refItem.format} onChange={(format) => onChange(update(spec, shelf, index, format ? { ...refItem, format } : withoutFormat(refItem)))} />
+        </>
+      )}
       <hr />
       <MenuItem active={spec.sort?.key === key && spec.sort.descending} onClick={() => sortBy(true)}>
         Sort by this, high to low
@@ -121,7 +193,7 @@ function PillMenu({ spec, shelf, index, refItem, field, onChange, onFilter, clos
       <MenuItem active={spec.sort?.key === key && !spec.sort.descending} onClick={() => sortBy(false)}>
         Sort by this, low to high
       </MenuItem>
-      {!rows && field && (
+      {!rows && field && !summed && (
         <MenuItem
           onClick={() => {
             close();
@@ -212,16 +284,18 @@ function ShelfRow({ shelf, spec, fields, onChange, onFilter, hint }: { shelf: Sh
   );
 }
 
-function FieldList({ fields, rows, spec, onChange, search }: { fields: FieldInfo[]; rows: number | null; spec: ChartSpec; onChange: (spec: ChartSpec) => void; search: string }) {
+function FieldList({ fields, rows, spec, onChange, search, errors, onCalc }: { fields: FieldInfo[]; rows: number | null; spec: ChartSpec; onChange: (spec: ChartSpec) => void; search: string; errors?: Record<string, string>; onCalc: (name?: string) => void }) {
   const byName = Object.fromEntries(fields.map((f) => [f.name, f]));
   const used = new Set(refsOf(spec).map((r) => r.ref.field));
-  const match = (f: FieldInfo) => !search || f.name.toLowerCase().includes(search.toLowerCase());
-  const dims = fields.filter((f) => f.role === "dimension" && match(f));
-  const measures = fields.filter((f) => f.role === "measure" && match(f));
+  const match = (name: string) => !search || name.toLowerCase().includes(search.toLowerCase());
+  const plain = fields.filter((f) => f.formula === undefined && match(f.name));
+  const dims = plain.filter((f) => f.role === "dimension");
+  const measures = plain.filter((f) => f.role === "measure");
+  const calcs = (spec.calcs ?? []).filter((c) => match(c.name));
   const item = (f: FieldInfo | typeof ROWS) => {
     const name = f === ROWS ? ROWS : f.name;
     return (
-      <li key={name}>
+      <li key={name} className={f !== ROWS && f.formula !== undefined ? "bi-calc-item" : undefined}>
         <button
           className={`bi-field ${used.has(name) ? "used" : ""}`}
           draggable
@@ -230,12 +304,23 @@ function FieldList({ fields, rows, spec, onChange, search }: { fields: FieldInfo
             e.dataTransfer.effectAllowed = "copyMove";
           }}
           onClick={() => onChange(quickAdd(spec, f, byName))}
-          title={f === ROWS ? "The number of rows. Click to add, or drag onto a shelf." : `${f.name}: ${f.type}${f.from_text ? " (written as text)" : ""}${f.distinct !== null ? `, about ${f.distinct.toLocaleString()} values` : ""}. Click to add, or drag onto a shelf.`}
+          title={
+            f === ROWS
+              ? "The number of rows. Click to add, or drag onto a shelf."
+              : f.formula !== undefined
+                ? `${f.name} = ${f.formula}${f.aggregate ? " (summed up already)" : ""}. Click to add, or drag onto a shelf.`
+                : `${f.name}: ${f.type}${f.from_text ? " (written as text)" : ""}${f.distinct !== null ? `, about ${f.distinct.toLocaleString()} values` : ""}. Click to add, or drag onto a shelf.`
+          }
         >
           <TypeGlyph type={f === ROWS ? "integer" : f.type} rows={f === ROWS} />
           <span className="ellipsis">{f === ROWS ? "Rows" : f.name}</span>
           {f === ROWS && rows !== null && <span className="faint small num">{num(rows)}</span>}
         </button>
+        {f !== ROWS && f.formula !== undefined && (
+          <button className="ghost icon-only bi-calc-edit" onClick={() => onCalc(f.name)} aria-label={`Edit the calculation ${f.name}`} title="Edit this calculation">
+            <Icon name="edit" size={12} />
+          </button>
+        )}
       </li>
     );
   };
@@ -249,6 +334,30 @@ function FieldList({ fields, rows, spec, onChange, search }: { fields: FieldInfo
         {(!search || "rows".includes(search.toLowerCase())) && item(ROWS)}
         {measures.map(item)}
       </ul>
+      <h4 className="bi-group">Calculations</h4>
+      <ul className="bi-field-list">
+        {calcs.map((c) => {
+          const found = byName[c.name];
+          if (found?.formula !== undefined) return item(found);
+          const problem = errors?.[c.name];
+          return (
+            <li key={c.name} className="bi-calc-item">
+              <button className="bi-field broken" onClick={() => onCalc(c.name)} title={problem ? `${c.name} does not work: ${problem}` : `${c.name}: checking`}>
+                <span className="bi-glyph" aria-hidden>
+                  {problem ? <Icon name="warning" size={11} /> : <Icon name="function" size={11} />}
+                </span>
+                <span className="ellipsis">{c.name}</span>
+              </button>
+              <button className="ghost icon-only bi-calc-edit" onClick={() => onCalc(c.name)} aria-label={`Edit the calculation ${c.name}`} title="Edit this calculation">
+                <Icon name="edit" size={12} />
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      <button className="ghost small bi-add-calc" onClick={() => onCalc()} title="A new field worked out from the others, like [profit] / [sales]">
+        <Icon name="function" size={12} /> Calculation
+      </button>
     </>
   );
 }
@@ -372,9 +481,86 @@ function SourcePicker({ spec, datasets, onChange }: { spec: ChartSpec; datasets:
   );
 }
 
+/** Lines across the values: statistics of what the chart draws, or values of your own (targets). */
+function LinesButton({ spec, mark, onChange }: { spec: ChartSpec; mark: Exclude<Mark, "auto">; onChange: (spec: ChartSpec) => void }) {
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState("");
+  const [name, setName] = useState("");
+  const anchor = useRef<HTMLButtonElement>(null);
+  const lines = spec.options?.lines ?? [];
+  const measure = mark === "scatter" ? spec.y[0] : spec.y.find((r) => r.agg) ?? spec.y[0];
+  const format = measure?.format ?? null;
+  const percentBars = mark === "bar" && Boolean(spec.options?.percent) && (spec.y.length > 1 || Boolean(spec.color && !spec.color.agg && spec.x));
+  const several = mark !== "scatter" && !(spec.options?.stacked || (mark === "area" && spec.options?.stacked !== false)) && (spec.y.length > 1 || Boolean(spec.color && !spec.color.agg && spec.x));
+  const setLines = (next: RefLine[]) => onChange({ ...spec, options: { ...spec.options, lines: next.length ? next : undefined } });
+  const parsed = parseAmount(value);
+  const full = lines.length >= MAX_REF_LINES;
+  const addValue = () => {
+    if (parsed === null || full) return;
+    setLines([...lines, { kind: "value", value: parsed, ...(name.trim() ? { label: name.trim() } : {}) }]);
+    setValue("");
+    setName("");
+  };
+  return (
+    <>
+      <button ref={anchor} className={`small ghost bi-lines-button ${lines.length ? "on" : ""}`} onClick={() => setOpen(!open)} aria-haspopup="dialog" aria-expanded={open}>
+        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+          <path d="M2 13h12M3.5 13V9M7 13V5M10.5 13V8" />
+          <path d="M1.5 6.5h13" strokeDasharray="2 2" />
+        </svg>
+        Lines{lines.length ? ` · ${lines.length}` : ""}
+      </button>
+      {open && (
+        <Popover anchor={anchor} onClose={() => setOpen(false)} width={286} className="bi-lines">
+          <div className="bi-menu">
+          <div className="bi-menu-head">Lines across the values</div>
+          {percentBars && <p className="faint small bi-menu-note">A 100% chart does not show lines: every bar reaches 100%.</p>}
+          {lines.map((line, i) => (
+            <div key={i} className="bi-line-row">
+              <span className={`bi-line-swatch ${line.kind === "value" ? "target" : ""}`} aria-hidden />
+              <span className="ellipsis">{refLineLabel(line, format)}</span>
+              <span className="spacer" />
+              <button className="icon-btn small" aria-label={`Remove ${refLineLabel(line, format)}`} title="Remove" onClick={() => setLines(lines.filter((_, j) => j !== i))}>
+                <Icon name="close" size={11} />
+              </button>
+            </div>
+          ))}
+          {lines.length > 0 && <hr />}
+          {REF_KINDS.filter((k) => k.kind !== "value").map((k) => (
+            <MenuItem key={k.kind} disabled={full || lines.some((l) => l.kind === k.kind)} onClick={() => setLines([...lines, { kind: k.kind }])}>
+              {k.label}
+            </MenuItem>
+          ))}
+          {several && <p className="faint small bi-menu-note">Each series gets its own line, in its colour.</p>}
+          <hr />
+          <form
+            className="bi-line-value"
+            onSubmit={(e) => {
+              e.preventDefault();
+              addValue();
+            }}
+          >
+            <span className="faint small">A value of your own, like a target</span>
+            <div className="bi-line-inputs">
+              <input aria-label="Line value" placeholder={format?.style === "percent" ? "25%" : "100K"} value={value} onChange={(e) => setValue(e.target.value)} inputMode="decimal" />
+              <input aria-label="Line name" placeholder="Target" value={name} maxLength={40} onChange={(e) => setName(e.target.value)} />
+              <button type="submit" className="small" disabled={parsed === null || full}>
+                Add
+              </button>
+            </div>
+            {value.trim() && parsed === null && <span className="error-text small">Type a number, like 1,500, 2.5M or 25%</span>}
+            {parsed !== null && <span className="faint small">Draws a line at {formatNumber(parsed, format, false)}</span>}
+          </form>
+          </div>
+        </Popover>
+      )}
+    </>
+  );
+}
+
 function Options({ spec, mark, onChange }: { spec: ChartSpec; mark: Exclude<Mark, "auto">; onChange: (spec: ChartSpec) => void }) {
   const options = spec.options ?? {};
-  const setOption = (key: keyof NonNullable<ChartSpec["options"]>, value: boolean | undefined) => onChange({ ...spec, options: { ...options, [key]: value } });
+  const setOption = (key: "stacked" | "percent" | "horizontal" | "donut", value: boolean | undefined) => onChange({ ...spec, options: { ...options, [key]: value } });
   const series = spec.y.length > 1 || Boolean(spec.color && !spec.color.agg && spec.x);
   const sortable = spec.x && !spec.x.agg && spec.y.some((r) => r.agg);
   const sortValue = spec.sort ? `${spec.sort.key}:${spec.sort.descending ? "d" : "a"}` : "";
@@ -389,6 +575,7 @@ function Options({ spec, mark, onChange }: { spec: ChartSpec; mark: Exclude<Mark
       )}
       {mark === "area" && series && <Switch on={options.stacked !== false} onChange={(on) => setOption("stacked", on)} label="Stacked" />}
       {mark === "pie" && <Switch on={options.donut !== false} onChange={(on) => setOption("donut", on)} label="Hole in the middle" />}
+      {LINE_MARKS.includes(mark) && spec.y.length > 0 && <LinesButton spec={spec} mark={mark} onChange={onChange} />}
       {sortable && (
         <label className="bi-inline">
           Sort
@@ -431,8 +618,16 @@ export function Builder({ spec, onChange, datasets, lockSource, extraFilters, ac
   const [showSql, setShowSql] = useState(false);
   const [newFilter, setNewFilter] = useState<Filter | null>(null);
   const [listOver, setListOver] = useState(false);
-  const { data, error: fieldsError, byName } = useFields(spec.source);
+  const [calcEditing, setCalcEditing] = useState<{ name?: string } | null>(null);
+  const { data, error: fieldsError, byName } = useFields(spec.source, spec.calcs);
   const { result, drawn, error, loading } = useChartResult(spec, extraFilters);
+  // a calculation changed between summed up and row by row: its pills follow
+  useEffect(() => {
+    if (!data) return;
+    const fitted = fitCalcRefs(spec, byName);
+    if (fitted !== spec) onChange(fitted);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the fields change
+  }, [byName]);
   const mark = resolveMark(spec, byName);
   const fields = data?.fields ?? [];
   const addFilter = (filter: Filter) => {
@@ -481,9 +676,30 @@ export function Builder({ spec, onChange, datasets, lockSource, extraFilters, ac
           ) : !data && (spec.source.dataset_id || spec.source.sql) ? (
             <Spinner />
           ) : (
-            <FieldList fields={fields} rows={data?.rows ?? null} spec={spec} onChange={onChange} search={search} />
+            <FieldList fields={fields} rows={data?.rows ?? null} spec={spec} onChange={onChange} search={search} errors={data?.calc_errors} onCalc={(name) => setCalcEditing({ name })} />
           )}
         </div>
+        {calcEditing && (
+          <CalcEditor
+            source={spec.source}
+            calcs={spec.calcs ?? []}
+            editing={calcEditing.name}
+            fields={fields}
+            onClose={() => setCalcEditing(null)}
+            onSave={(calc, previous) => {
+              onChange(saveCalc(spec, calc, previous));
+              setCalcEditing(null);
+            }}
+            onDelete={
+              calcEditing.name === undefined
+                ? undefined
+                : () => {
+                    onChange(removeCalc(spec, calcEditing.name!));
+                    setCalcEditing(null);
+                  }
+            }
+          />
+        )}
         <p className="bi-side-tip faint small">Click a field to add it, or drag it onto a shelf. Drag a field back here to remove it.</p>
       </aside>
       <section className="bi-main">
@@ -525,13 +741,14 @@ export function Builder({ spec, onChange, datasets, lockSource, extraFilters, ac
                   key={i}
                   filter={filter}
                   source={spec.source}
+                  calcs={spec.calcs}
                   field={byName[filter.field]}
                   startOpen={filter === newFilter}
                   onChange={(next) => onChange({ ...spec, filters: spec.filters.map((f, j) => (j === i ? next : f)) })}
                   onRemove={() => onChange({ ...spec, filters: spec.filters.filter((_, j) => j !== i) })}
                 />
               ))}
-              <NewFilterButton fields={fields} onPick={addFilter} />
+              <NewFilterButton fields={fields.filter((f) => !f.aggregate)} onPick={addFilter} />
             </div>
           </div>
         </div>

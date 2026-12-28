@@ -28,11 +28,12 @@ from typing import Any
 
 import pandas as pd
 
-from . import datasets, sql
+from . import calc, datasets, sql
 from .util import UserError, frame_rows, new_id, now
 from .workspace import Workspace
 
 ROWS = "*"  # the "Rows" measure: count(*)
+CALC = "calc"  # the app marks an aggregate calculation on a shelf with this "agg"
 MAX_ROWS = 20_000  # groups a chart can draw
 MAX_POINTS = 5_000  # raw rows (scatter points, lines without a measure)
 MAX_TABLE = 1_000  # raw rows in a table
@@ -85,9 +86,14 @@ class Field:
     type: str  # integer, number, text, date, boolean
     parse: str | None = None  # how a date written as text is read: "cast" or a strptime format
     distinct: int | None = None
+    formula: str | None = None  # a calculated field: what the user wrote
+    sql: str | None = None  # ... and its SQL
+    aggregate: bool = False  # a formula that sums rows up: a measure as it is
 
     @property
     def expr(self) -> str:
+        if self.sql is not None:
+            return f"({self.sql})"
         return parsed(quote(self.name), self.parse)
 
     @property
@@ -98,6 +104,8 @@ class Field:
     def role(self) -> str:
         """Numbers are measures, except IDs and whole numbers with only a few values (classes,
         ratings, 0/1)."""
+        if self.aggregate:
+            return "measure"
         if self.type == "integer" and looks_like_id(self.name):
             return "dimension"
         if self.type == "integer" and self.distinct is not None and self.distinct <= 12:
@@ -108,6 +116,9 @@ class Field:
         out: dict[str, Any] = {"name": self.name, "type": self.type, "role": self.role, "distinct": self.distinct}
         if self.parse:
             out["from_text"] = True
+        if self.formula is not None:
+            out["formula"] = self.formula
+            out["aggregate"] = self.aggregate
         return out
 
 
@@ -358,13 +369,105 @@ def _fields(src: Source) -> list[Field]:
     return fields
 
 
-def fields(ws: Workspace, source: Any) -> dict[str, Any]:
-    """The chart data's fields (type, dimension or measure, about how many values) and its size."""
+MAX_CALCS = 30
+_TYPE_WORDS = {"VARCHAR": "text", "BOOLEAN": "yes/no", "DATE": "a date", "TIMESTAMP": "a date",
+               "TIMESTAMP WITH TIME ZONE": "a date", "INTERVAL": "a time span", "NULL": "nothing"}  # fmt: skip
+
+
+def _plain_calc_error(message: str) -> str:
+    """DuckDB's binder errors in words: "+ does not work on text and a number"."""
+    text = sql._tidy_message(message).split("\n")[0]
+    found = re.search(r"No function matches the given name and argument types '([^(]+)\((.*?)\)'", text)
+    if found:
+        kinds = [_TYPE_WORDS.get(t.strip(), "a number") for t in found.group(2).split(",") if t.strip()]
+        what = " and ".join(dict.fromkeys(kinds)) or "these values"
+        return (f"{found.group(1)} does not work on {what}: turn values into numbers with number() "
+                "or into text with text()")  # fmt: skip
+    return re.sub(r"^\w+ Error: ", "", text)
+
+
+def _calc_fields(src: Source, base: list[Field], calcs: Any) -> tuple[list[Field], dict[str, str]]:
+    """A chart's calculated fields, in order: each may use the data's fields and the ones before it.
+    Ones that do not work are left out, with what is wrong."""
+    if not calcs:
+        return [], {}
+    if not isinstance(calcs, list):
+        raise UserError("calculations are a list")
+    duckdb = sql._duckdb()
+    known = {f.name: calc.Known(f.expr, f.type, False) for f in base}
+    made: list[Field] = []
+    errors: dict[str, str] = {}
+    for given in calcs[:MAX_CALCS]:
+        if not isinstance(given, dict):
+            continue
+        name = " ".join(str(given.get("name") or "").split())[:64]
+        try:
+            if not name:
+                raise UserError("a calculation needs a name")
+            if name == ROWS or name in known:
+                raise UserError(f"there is already a field called {name}: give the calculation another name")
+            compiled = calc.compile_formula(str(given.get("formula") or ""), known)
+            try:
+                types = src.connection.sql(f"{_with(src.ctes)}select {compiled.sql} as v from {quote(src.table)} limit 0").types
+            except duckdb.Error as error:
+                raise UserError(_plain_calc_error(str(error))) from error
+            kind = _kind(str(types[0]))
+            field = Field(name, "number" if compiled.aggregate and kind == "integer" else kind, None, None,
+                          str(given.get("formula")), compiled.sql, compiled.aggregate)  # fmt: skip
+        except UserError as error:
+            errors[name or "(no name)"] = str(error)
+            if name and name not in known:
+                known[name] = calc.Known("null", None, False, str(error))
+            continue
+        made.append(field)
+        known[name] = calc.Known(field.expr, field.type, field.aggregate)
+    rows = [f for f in made if not f.aggregate]
+    if rows:  # how many values: whole numbers with few of them are categories
+        counts = ", ".join(f"approx_count_distinct({f.expr})" for f in rows)
+        try:
+            found = src.connection.sql(f"{_with(src.ctes)}select {counts} from {quote(src.table)}").fetchall()[0]
+            for f, n in zip(rows, found, strict=True):
+                f.distinct = int(n) if n is not None else None
+        except duckdb.Error:  # a formula can still fail on some values (a date read from text)
+            pass
+    return made, errors
+
+
+def _chart_fields(src: Source, calcs: Any = None) -> tuple[dict[str, Field], dict[str, str]]:
+    base = _fields(src)
+    extra, errors = _calc_fields(src, base, calcs)
+    return {f.name: f for f in [*base, *extra]}, errors
+
+
+def _used_fields(spec: dict[str, Any]) -> list[str]:
+    refs = [spec.get("x"), spec.get("color"), spec.get("size")]
+    for key in ("y", "detail"):
+        listed = spec.get(key) or []
+        refs += listed if isinstance(listed, list) else [listed]
+    names = [r if isinstance(r, str) else r.get("field") for r in refs if isinstance(r, (str, dict))]
+    names += [f.get("field") for f in spec.get("filters") or [] if isinstance(f, dict)]
+    return [str(n) for n in names if n]
+
+
+def _usable_fields(src: Source, calcs: Any, used: list[str]) -> dict[str, Field]:
+    """The fields a chart can use. A calculation that does not work is an error only when it is used."""
+    by_name, errors = _chart_fields(src, calcs)
+    for name in used:
+        if name in errors and name not in by_name:
+            raise UserError(f"the calculation {name} does not work: {errors[name]}")
+    return by_name
+
+
+def fields(ws: Workspace, source: Any, calcs: Any = None) -> dict[str, Any]:
+    """The chart data's fields (type, dimension or measure, about how many values) and its size,
+    then the chart's calculated fields; ``calc_errors`` says what is wrong with broken ones."""
     src = _open(ws, source)
     try:
-        found = _fields(src)
+        by_name, errors = _chart_fields(src, calcs)
         rows = src.connection.sql(f"{_with(src.ctes)}select count(*) from {quote(src.table)}").fetchall()[0][0]
-        out = {"table": src.table, "rows": int(rows), "fields": [f.public() for f in found]}
+        out = {"table": src.table, "rows": int(rows), "fields": [f.public() for f in by_name.values()]}
+        if errors:
+            out["calc_errors"] = errors
         if src.extract is not None:
             out["extract"] = _extract_public(src.extract)
         return out
@@ -436,7 +539,7 @@ class Ref:
 
     @property
     def measure(self) -> bool:
-        return self.agg is not None
+        return self.agg is not None or bool(self.field and self.field.aggregate)
 
     def base(self) -> str:
         return self.field.expr if self.field else "*"
@@ -453,6 +556,8 @@ class Ref:
         return expr
 
     def expr(self) -> str:
+        if self.field is not None and self.field.aggregate:
+            return self.field.expr
         if not self.agg:
             return self.dimension_expr()
         if self.field is None:
@@ -464,6 +569,8 @@ class Ref:
 
     def kind(self) -> str:
         """The type of its values."""
+        if self.field is not None and self.field.aggregate:
+            return self.field.type
         if self.agg in ("count", "count_distinct"):
             return "integer"
         if self.agg in NUMERIC_AGGS:
@@ -501,13 +608,17 @@ def _ref(given: Any, key: str, by_name: dict[str, Field]) -> Ref | None:
         raise UserError("a shelf holds a field")
     name = str(given.get("field") or "")
     agg = given.get("agg") or None
-    if agg is not None and agg not in AGGREGATES:
+    if agg is not None and agg not in AGGREGATES and agg != CALC:
         raise UserError(f"{agg!r} is not a way to sum up a field")
     if name == ROWS:
         return Ref(key, None, "count")
     if name not in by_name:
         raise UserError(f"there is no field {name!r} in this data")
     field = by_name[name]
+    if field.aggregate:  # sums rows up already: used as it is, wherever it is put
+        return Ref(key, field, None)
+    if agg == CALC:  # was summed up before its formula changed: a plain field now
+        agg = None
     if agg in NUMERIC_AGGS and not (field.numeric or field.type == "boolean"):
         raise UserError(f"{field.name} is {field.type}: count it instead of {AGG_LABELS[agg].lower()}")
     time = given.get("time") or None
@@ -536,6 +647,10 @@ def _filter_sql(given: Any, by_name: dict[str, Field], optional: bool = False) -
             return None  # a dashboard filter skips charts without its field
         raise UserError(f"there is no field {name!r} in this data")
     field = by_name[name]
+    if field.aggregate:
+        if optional:
+            return None
+        raise UserError(f"{name} sums rows up, so it cannot pick rows: filter on the fields it uses")
     ref = Ref("filter", field, None, given.get("time") if field.type == "date" else None, None)
     if ref.time and ref.time not in TIME_UNITS and ref.time not in TIME_PARTS:
         raise UserError(f"{ref.time!r} is not a date unit")
@@ -694,7 +809,7 @@ def compile_query(
 
 def _run(src: Source, spec: dict[str, Any], extra: list[Any] | None = None) -> dict[str, Any]:
     started = clock.perf_counter()
-    by_name = {f.name: f for f in _fields(src)}
+    by_name = _usable_fields(src, spec.get("calcs"), _used_fields(spec))
     compiled = compile_query(src, spec, by_name, extra)
     plan = compiled.plan
     sampled = False
@@ -759,15 +874,19 @@ def query_many(ws: Workspace, items: Any) -> list[dict[str, Any]]:
     return out
 
 
-def values(ws: Workspace, source: Any, field: str, search: str = "", time: str | None = None) -> dict[str, Any]:
+def values(
+    ws: Workspace, source: Any, field: str, search: str = "", time: str | None = None, calcs: Any = None
+) -> dict[str, Any]:
     """A field's values with how many rows have each (most first), for filters; numbers and dates
     also give their smallest and largest."""
     src = _open(ws, source)
     try:
-        by_name = {f.name: f for f in _fields(src)}
+        by_name = _usable_fields(src, calcs, [field])
         if field not in by_name:
             raise UserError(f"there is no field {field!r} in this data")
         found = by_name[field]
+        if found.aggregate:
+            raise UserError(f"{field} sums rows up, so it has no values of its own to pick")
         ref = Ref(
             "v", found, None, time if found.type == "date" and (time in TIME_UNITS or time in TIME_PARTS) else None
         )

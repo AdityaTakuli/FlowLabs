@@ -36,3 +36,17 @@ state format and its own computation layer, and the AI panel could not drive it 
   and every source FlowLabs can connect to works. The cost: data can be stale (the chart shows when
   it was taken), and very large tables need a query that sums them up first. Live queries pushed
   down to each database's dialect can come later.
+- **Calculated fields are a small formula language of our own** (`core/calc.py`), not SQL
+  expressions. A Pratt parser accepts fields in `[brackets]`, quoted values, operators and a fixed
+  list of functions, and writes DuckDB SQL; anything else (a `;`, a subquery, a cast, an unknown
+  function) is refused before DuckDB sees it. DuckDB then checks the types with a `LIMIT 0` query,
+  and its errors are put in words. One language serves datasets, queries and database snapshots,
+  as the compiler does. A formula that sums rows up (`sum([a]) / sum([b])`) is a measure used as it
+  is in each group; one that does not is a field like any other. Calculations live in the chart's
+  spec, so a chart carries its own; shared, named calculations per dataset can come later.
+- **A dashboard is shared as one HTML file**, not a link to a server: FlowLabs runs on the user's
+  computer, so there is nothing to host. The app ships a small viewer (`src/share/viewer.tsx`,
+  built by `vite.share.config.ts` into `share/`) that draws the same chart components; the file
+  holds the viewer, the styles and each chart's result as JSON, and asks nothing of a network. It
+  is a snapshot: it carries what the charts draw, not rows, queries or connections, and its filters
+  cannot change.

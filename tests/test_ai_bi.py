@@ -145,3 +145,47 @@ def test_a_chart_on_a_database_query_keeps_its_query(ws, tmp_path):
     changed = ai_bi.validate(ws, action("update_chart", "t1", x="city", y=[{"field": "amount", "agg": "sum"}]), board)
     assert changed["chart"]["source"] == source and changed["chart"]["y"] == [{"field": "amount", "agg": "sum"}]
     assert bi.query(ws, changed["chart"])["rows"] == [["Delhi", 20.0], ["Pune", 9.5]]
+
+
+def test_number_formats_are_kept_and_checked(ws, board, churn_id):
+    raw = action("add_chart", dataset_id=churn_id, x="contract",
+                 y=[{"field": "churned", "agg": "avg", "format": {"style": "percent", "decimals": 1.0}},
+                    {"field": "monthly_charges", "agg": "sum", "format": {"style": "currency", "currency": "eur"}},
+                    {"field": "*", "format": {"style": "number", "decimals": 99}},
+                    {"field": "tenure_months", "agg": "max", "format": {"style": "<script>"}}])  # fmt: skip
+    ys = ai_bi.validate(ws, raw, board)["chart"]["y"]
+    assert ys[0]["format"] == {"style": "percent", "decimals": 1}
+    assert ys[1]["format"] == {"style": "currency", "currency": "EUR"}
+    assert ys[2] == {"field": "*", "agg": "count", "format": {"style": "number"}}
+    assert "format" not in ys[3]
+    assert "percent" in ai_bi.ABILITY
+
+
+def test_reference_lines_are_kept_and_checked(ws, board, churn_id):
+    lines = [
+        {"kind": "average"},
+        {"kind": "value", "value": "1,500", "label": "  Target  "},
+        {"kind": "value", "value": float("inf")},
+        {"kind": "value", "value": True},
+        {"kind": "value"},
+        {"kind": "trend"},
+        "average",
+        {"kind": "median", "label": "x" * 90},
+        *({"kind": "max"} for _ in range(10)),
+    ]
+    raw = action("add_chart", dataset_id=churn_id, x="contract", y=[{"field": "monthly_charges", "agg": "sum"}],
+                 options={"stacked": 1, "lines": lines, "evil": "<script>"})  # fmt: skip
+    chart = ai_bi.validate(ws, raw, board)["chart"]
+    got = chart["options"]["lines"]
+    assert got[:3] == [{"kind": "average"}, {"kind": "value", "value": 1500.0, "label": "Target"}, {"kind": "median", "label": "x" * 40}]
+    assert len(got) == ai_bi.MAX_LINES and all(line == {"kind": "max"} for line in got[3:])
+    assert chart["options"]["stacked"] is True and "evil" not in chart["options"]
+    assert "lines" in ai_bi.ABILITY
+    # the AI is told the lines a chart has
+    board["tiles"][0]["chart"]["options"] = {"lines": [{"kind": "average"}, {"kind": "value", "value": 9, "label": "Goal"}]}
+    assert "lines: average, Goal at 9" in ai_bi.describe(ws, board)
+
+
+def test_no_lines_no_key(ws, board, churn_id):
+    raw = action("add_chart", dataset_id=churn_id, x="contract", y=[{"field": "monthly_charges", "agg": "sum"}], options={"lines": "average"})
+    assert ai_bi.validate(ws, raw, board)["chart"]["options"] == {}

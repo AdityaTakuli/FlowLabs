@@ -46,6 +46,10 @@ Click a field on a shelf for its menu:
   **Month of year**, **Weekday**, **Hour of day**.
 - For a number on X: **Exact values**, **Bins** with a size worked out from the data, or a bin
   size of your own.
+- **Numbers** sets how a number is written on the axis, in tooltips, tables and big numbers:
+  **Number**, **Percent** (0.265 shows as 26.5%, for shares and rates), or **Money** in a currency
+  you pick, each with a number of **Decimals**. **Automatic** writes 1.2M, 12.5 and 0.042. The format
+  only changes how the chart reads: the data stays as it is.
 - **Sort** by this field, largest or smallest first.
 - **Filter on…** adds a filter for it. **Remove** takes it off (so does dragging it back onto the
   field list).
@@ -71,6 +75,21 @@ fields, and names its pick beside the icons:
 **Sort** and **Show** (top 3, 5, 10, 20 or 50) under the chart types order the groups and keep the
 biggest ones.
 
+### Lines across the values
+
+**Lines** under the chart types draws reference lines on bars, lines, areas and scatter charts:
+
+- **Average**, **Median**, **Minimum** or **Maximum** of what the chart shows. After **Show: Top 10**
+  that is the ten bars shown. A dashed line goes where the value is, labelled with it. When colour
+  splits the chart, each series gets its own line in its colour. A stacked chart gets one line, for
+  the totals.
+- **A value of your own**, like a target: type it as you would write it (`150K`, `1,500`, `2.5M`,
+  `$40`, or `25%` on a chart of percentages) and give it a name. It is drawn as a solid orange line,
+  and the axis stretches to show it.
+
+Lines only change the drawing, so adding one runs no new query. A **100%** chart shows no lines,
+because every bar reaches 100%.
+
 ### Filters on a chart
 
 **Filter** on the Filters shelf picks a field:
@@ -80,6 +99,42 @@ biggest ones.
 - **Range** for numbers and dates: from, to, or both.
 - **Contains** keeps text that contains some letters, in any case.
 - **Empty** keeps the rows with no value, or the rows with one.
+
+### Calculations
+
+**Calculation**, below the fields, makes a new field from the others, like a spreadsheet formula:
+
+| Formula | What it gives |
+| --- | --- |
+| `[profit] / [sales]` | A number for each row, to sum up or average |
+| `if([amount] > 100, 'big', 'small')` | A category for each row |
+| `datediff('day', [ordered_on], [shipped_on])` | Days between two dates |
+| `sum([profit]) / sum([sales])` | A margin, summed up already |
+| `countd([customer])` | How many different customers |
+
+Fields are written in `[brackets]` (a plain one-word name works without them) and text in
+`'quotes'`. Click a field or a function in the editor to put it in at the cursor. The formula is
+checked as you type: it says what it makes, or what is wrong.
+
+A formula with `sum`, `avg`, `median`, `min`, `max`, `count` or `countd` is **summed up already**:
+it goes on Y as it is, in each group (a margin per region is total profit over total sales in that
+region, not an average of row margins). It cannot also use fields outside those, and it cannot be a
+filter. A formula without them works out a value for each row, and is a category or a number like
+any other field: it can be summed, put in bins, filtered and shown in a table.
+
+- **Numbers**: `+ - * /`, `^` for a power, `%` for the remainder, `round([x], 2)`, `abs`, `floor`,
+  `ceil`, `sqrt`, `ln`, `log`, `least(a, b)`, `greatest(a, b)`. Dividing by zero gives an empty value.
+- **Logic**: `= != < <= > >=`, `and`, `or`, `not`, `if(test, then, else)`, `ifnull([x], other)`,
+  `isnull([x])`.
+- **Text**: `lower`, `upper`, `trim`, `length`, `left([x], 3)`, `right([x], 3)`,
+  `replace([x], 'a', 'b')`, `contains([x], 'part')`, `startswith`, `endswith`, and `&` to join.
+- **Dates**: `year`, `quarter`, `month`, `day`, `weekday` (1 is Monday), `hour`,
+  `datetrunc('month', [d])`, `datediff('day', [a], [b])`, `dateadd('day', 7, [d])`, `today()`, `now()`.
+- **Types**: `number([x])` reads text as a number, `text([x])` writes a value as text, `date([x])`
+  reads text as a date.
+
+A calculation can use the ones above it in the list. The pencil beside one edits, renames or
+deletes it; renaming keeps it on its shelves. Calculations belong to their chart.
 
 ### The query behind a chart
 
@@ -113,8 +168,20 @@ In **Edit** mode:
 - **Text** adds a note. Double-click it to write; it takes Markdown (`# Heading`, `**bold**`,
   lists, links).
 
-**View** hides the editing tools. **Print or save as PDF** (the arrow at the top right) prints the
-dashboard without the toolbars, keeping each chart whole on a page.
+**View** hides the editing tools.
+
+## Share a dashboard
+
+**Share** at the top right:
+
+- **HTML file** saves the dashboard as one `.html` file to send by email or chat, or put on a
+  shared drive. It opens in any browser, on any computer or phone, without FlowLabs and without
+  the internet: the charts look as they do here, show their values when you point at them, and
+  switch between light and dark. It is a **snapshot**: it holds the numbers the charts show at
+  that moment, with the dashboard's filters, and says when it was made. It does not hold your
+  rows, queries or database connections, only what the charts draw.
+- **Print or PDF** opens your system's print window: the dashboard prints without the toolbars,
+  each chart whole on a page. Choose *Save as PDF* there for a PDF.
 
 ## Filter every chart
 
@@ -141,7 +208,9 @@ On a dashboard, the [AI panel](guide:sql#the-ai-panel) can add, change and remov
 chart will be, and fields your data does not have are named and left out. **Apply** puts it on the
 dashboard and **Undo** takes it back.
 
-The AI sees the dashboard's charts and your datasets' field names; it does not see the data.
+It can also write calculations for a chart ("churn rate by contract"); they show in the chart's
+field list to check or change. The AI sees the dashboard's charts and your datasets' field names; it
+does not see the data.
 
 ## Limits
 

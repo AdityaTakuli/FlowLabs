@@ -1,6 +1,6 @@
 // A chart result (rows from core/bi.py) shaped for drawing: categories and series for bars and lines,
 // slices, a heatmap's cells, points. The engine already grouped, summed and ordered the rows.
-import { valueLabel, type ChartResult, type ResultColumn } from "./spec";
+import { REF_KINDS, valueLabel, type ChartResult, type RefLine, type ResultColumn } from "./spec";
 
 export const SERIES_COLOURS = ["var(--c-blue)", "var(--signal)", "var(--c-green)", "var(--c-purple)", "var(--c-cyan)", "var(--c-pink)", "var(--c-olive)", "var(--c-indigo)", "var(--c-brown)", "var(--c-grey)", "var(--c-orange)", "var(--c-red)"];
 export const MAX_SERIES = 12;
@@ -30,6 +30,18 @@ export interface Shaped {
   /** The measure the values are (the first, when colour splits). */
   measures: ResultColumn[];
   hiddenSeries: number;
+}
+
+/** A line along dates or numbers has no place for the rows without one: they are left out (a
+    category axis keeps them as "(empty)"). */
+export function placedOnly(shaped: Shaped): Shaped {
+  const keep = shaped.categories.map((c) => c.value !== null && c.value !== undefined);
+  if (keep.every(Boolean) || !keep.some(Boolean)) return shaped;
+  return {
+    ...shaped,
+    categories: shaped.categories.filter((_, i) => keep[i]),
+    series: shaped.series.map((s) => ({ ...s, values: s.values.filter((_, i) => keep[i]) })),
+  };
 }
 
 export function columnsByKey(result: ChartResult): Map<string, { column: ResultColumn; index: number }> {
@@ -259,4 +271,72 @@ export function niceDomain(values: number[], zero = true): [number, number] {
     lo = Math.floor(lo / step + 1e-9) * step;
   }
   return [lo, hi];
+}
+
+// ---------------------------------------------------------------------------- reference lines
+
+/** Values a line can be worked out from: one series, the stack totals, or a scatter's points. */
+export interface LineGroup {
+  values: (number | null | undefined)[];
+  /** Given when there are several groups: each line takes its series' colour. */
+  colour?: string;
+  format: (value: unknown) => string;
+}
+
+export interface DrawnLine {
+  key: string;
+  at: number;
+  text: string;
+  /** The series' colour, or null for the one line of a chart with one series. */
+  colour: string | null;
+  /** A value of your own: drawn in the signal colour. */
+  target: boolean;
+}
+
+export function statistic(kind: Exclude<RefLine["kind"], "value">, values: number[]): number | null {
+  if (!values.length) return null;
+  if (kind === "min") return Math.min(...values);
+  if (kind === "max") return Math.max(...values);
+  if (kind === "average") return values.reduce((a, b) => a + b, 0) / values.length;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
+}
+
+/** Where each line goes and what it says. A statistic is of what the chart draws, so of the bars
+    left after Top N, once per series (in its colour); a value of your own is drawn once. */
+export function referenceLines(lines: RefLine[] | undefined, groups: LineGroup[]): DrawnLine[] {
+  const drawn: DrawnLine[] = [];
+  (lines ?? []).forEach((line, i) => {
+    const name = line.label?.trim() || REF_KINDS.find((k) => k.kind === line.kind)?.label || "";
+    if (line.kind === "value") {
+      if (typeof line.value !== "number" || !Number.isFinite(line.value) || !groups.length) return;
+      const text = line.label?.trim() ? `${line.label.trim()} ${groups[0]!.format(line.value)}` : groups[0]!.format(line.value);
+      drawn.push({ key: `l${i}`, at: line.value, text, colour: null, target: true });
+      return;
+    }
+    groups.forEach((group, g) => {
+      const values = group.values.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+      const at = statistic(line.kind as Exclude<RefLine["kind"], "value">, values);
+      if (at === null) return;
+      drawn.push({ key: `l${i}g${g}`, at, text: `${name} ${group.format(at)}`, colour: groups.length > 1 ? (group.colour ?? null) : null, target: false });
+    });
+  });
+  return drawn;
+}
+
+/** Label positions along one side, pushed apart so none overlap (`gap` pixels at least), in the
+    same order as `positions`. */
+export function spreadLabels(positions: number[], gap: number, min = -Infinity, max = Infinity): number[] {
+  const order = positions.map((p, i) => ({ p, i })).sort((a, b) => a.p - b.p);
+  const placed: number[] = [];
+  order.forEach(({ p }, k) => {
+    placed.push(k ? Math.max(p, placed[k - 1]! + gap) : Math.max(min, p));
+  });
+  // pushed past the end: move the whole run back
+  const over = placed.length ? placed[placed.length - 1]! - max : 0;
+  if (over > 0) for (let k = placed.length - 1; k >= 0; k--) placed[k] = Math.min(placed[k]!, (k === placed.length - 1 ? max : placed[k + 1]! - gap));
+  const out = new Array<number>(positions.length);
+  order.forEach(({ i }, k) => (out[i] = placed[k]!));
+  return out;
 }

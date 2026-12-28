@@ -1,0 +1,13 @@
+/* The shared dashboard's own page (the app's styles come first). */
+html, body, #root { height: auto; min-height: 100%; }
+body { background: var(--paper); overflow: auto; }
+.share-page { max-width: 1600px; margin: 0 auto; padding: 22px 20px 28px; }
+.share-head { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 16px; }
+.share-head h1 { font: 700 26px var(--display); letter-spacing: -0.02em; margin: 0 0 4px; }
+.share-head p { margin: 0; max-width: 70ch; }
+.share-foot { margin-top: 18px; text-align: center; }
+@media print {
+  .share-head button { display: none !important; }
+  .share-page { padding: 0; }
+  .dash-tile { box-shadow: none; break-inside: avoid; }
+}

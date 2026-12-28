@@ -11,6 +11,7 @@ __pycache__/
 node_modules/
 apps/web/dist/
 apps/web/public/flowlabs-core.zip
+apps/web/public/share/
 apps/web/tsconfig.tsbuildinfo
 src/flowlabs/web/
 build/

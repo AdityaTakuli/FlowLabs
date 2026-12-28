@@ -15,8 +15,11 @@ import { BiChart, type Pick } from "../bi/BiChart";
 import { Builder } from "../bi/Builder";
 import { FieldPicker, FilterChip, newFilterFor } from "../bi/FilterEditor";
 import { COLUMNS, freeSpot, moveTile, resizeTile, ROW_PX } from "../bi/layout";
-import { Popover } from "../bi/Popover";
-import { chartTitle, emptyDashboard, emptySpec, sourceKey, valueLabel, type ChartSpec, type DashFilter, type Dashboard, type DashboardMeta, type FieldInfo, type Filter, type Tile } from "../bi/spec";
+import { MenuItem, Popover } from "../bi/Popover";
+import { collectShare, shareFileName, shareHtml, viewerFiles } from "../bi/share";
+import { saveBlob } from "../engine/engine";
+import { version } from "../../package.json";
+import { chartTitle, emptyDashboard, emptySpec, fieldsKey, filterLabel, sourceKey, valueLabel, type ChartSpec, type DashFilter, type Dashboard, type DashboardMeta, type FieldInfo, type Filter, type Tile } from "../bi/spec";
 import { loadFields, refreshSource, useChartResult } from "../bi/useBi";
 import { useAiTarget } from "../components/AiPanel";
 import { dashboardChange, describeDashboard, tileSize } from "./dashboardAi";
@@ -240,7 +243,7 @@ function TileView({ tile, filters, selection, onPick, editing, onEdit, onRemove,
   const extra = useMemo(() => [...filters, ...(selection && selection.tile !== tile.id ? [selection.filter] : [])], [filters, selection, tile.id]);
   const { result, drawn, error, loading } = useChartResult(chart, extra, 60);
   const [draft, setDraft] = useState<string | null>(null);
-  const fields = chart ? fieldsBySource[sourceKey(chart.source)] : undefined;
+  const fields = chart ? fieldsBySource[fieldsKey(chart)] : undefined;
   if (tile.kind === "text")
     return (
       <div className="dash-text" onDoubleClick={() => editing && setDraft(tile.text ?? "")}>
@@ -474,13 +477,14 @@ function Grid({ dashboard, editing, change, filters, selection, onPick, onEdit, 
   );
 }
 
-function DashboardFilters({ dashboard, change, fieldsBySource, sources }: { dashboard: Dashboard; change: (update: (d: Dashboard) => Dashboard) => void; fieldsBySource: Record<string, Record<string, FieldInfo>>; sources: { key: string; source: ChartSpec["source"] }[] }) {
+function DashboardFilters({ dashboard, change, fieldsBySource, sources }: { dashboard: Dashboard; change: (update: (d: Dashboard) => Dashboard) => void; fieldsBySource: Record<string, Record<string, FieldInfo>>; sources: TileSource[] }) {
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
   const [fresh, setFresh] = useState<string | null>(null);
   // a field in any chart's data; the first data that has it lists its values
   const all = new Map<string, { field: FieldInfo; source: ChartSpec["source"] }>();
-  for (const { key, source } of sources) for (const field of Object.values(fieldsBySource[key] ?? {})) if (!all.has(field.name)) all.set(field.name, { field, source });
+  // the data's own fields: a chart's calculations are its own
+  for (const { key, source } of sources) for (const field of Object.values(fieldsBySource[key] ?? {})) if (field.formula === undefined && !all.has(field.name)) all.set(field.name, { field, source });
   return (
     <>
       {dashboard.filters.map((filter) => {
@@ -520,6 +524,69 @@ function DashboardFilters({ dashboard, change, fieldsBySource, sources }: { dash
 }
 
 /** Charts on database connections draw snapshots of their queries: run them all again. */
+/** Share: one HTML file that opens anywhere (a snapshot of the charts), or print. */
+function ShareMenu({ name, dashboard, filters, fieldsBySource }: { name: string; dashboard: Dashboard; filters: Filter[]; fieldsBySource: Record<string, Record<string, FieldInfo>> }) {
+  const { engine, notify, fail } = useApp();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const anchor = useRef<HTMLButtonElement>(null);
+  const saveHtml = async () => {
+    setOpen(false);
+    setBusy(true);
+    try {
+      const known = Object.assign({}, ...Object.values(fieldsBySource)) as Record<string, FieldInfo>;
+      const words = filters.map((f) => {
+        const field = known[f.field];
+        return filterLabel(f, field ? { type: field.type, time: f.time ?? null, bin: f.bin ?? null, role: "dimension" } : undefined);
+      });
+      const [shared, viewer] = await Promise.all([collectShare(engine, name, dashboard, filters, words, version), viewerFiles()]);
+      const file = shareFileName(name);
+      await saveBlob(new Blob([shareHtml(shared, viewer.js, viewer.css)], { type: "text/html" }), file);
+      notify(`Saved ${file}: it opens in any browser, without FlowLabs`, "ok");
+    } catch (error) {
+      fail(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <button ref={anchor} className="ghost small" onClick={() => setOpen(!open)} disabled={busy} aria-haspopup="menu" aria-expanded={open} title="Share this dashboard">
+        {busy ? <Spinner /> : <Icon name="upload" size={13} />} Share
+      </button>
+      {open && (
+        <Popover anchor={anchor} onClose={() => setOpen(false)} width={270}>
+          <div role="menu" className="bi-menu">
+            <MenuItem onClick={() => void saveHtml()} disabled={!dashboard.tiles.length} title="One file with the charts as they are now: send it, or open it in any browser">
+              <span className="bi-menu-two">
+                <span>HTML file</span>
+                <span className="faint small">A snapshot that opens in any browser</span>
+              </span>
+            </MenuItem>
+            <MenuItem
+              onClick={() => {
+                setOpen(false);
+                window.print();
+              }}
+            >
+              <span className="bi-menu-two">
+                <span>Print or PDF</span>
+                <span className="faint small">Your system's print window</span>
+              </span>
+            </MenuItem>
+          </div>
+        </Popover>
+      )}
+    </>
+  );
+}
+
+interface TileSource {
+  key: string;
+  source: ChartSpec["source"];
+  calcs?: ChartSpec["calcs"];
+}
+
 function RefreshDatabases({ sources }: { sources: ChartSpec["source"][] }) {
   const { engine, fail } = useApp();
   const [busy, setBusy] = useState(false);
@@ -549,16 +616,18 @@ function Editor({ dashboardId }: { dashboardId: string }) {
   const [editingTile, setEditingTile] = useState<{ tile: Tile | null; spec: ChartSpec } | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [fieldsBySource, setFieldsBySource] = useState<Record<string, Record<string, FieldInfo>>>({});
-  const sources = useMemo(() => {
-    const seen = new Map<string, ChartSpec["source"]>();
-    for (const tile of dashboard?.tiles ?? []) if (tile.kind === "chart" && tile.chart) seen.set(sourceKey(tile.chart.source), tile.chart.source);
-    return [...seen.entries()].map(([key, source]) => ({ key, source }));
+  // each chart's fields, with its calculations
+  const sources = useMemo((): TileSource[] => {
+    const seen = new Map<string, TileSource>();
+    for (const tile of dashboard?.tiles ?? []) if (tile.kind === "chart" && tile.chart) seen.set(fieldsKey(tile.chart), { key: fieldsKey(tile.chart), source: tile.chart.source, calcs: tile.chart.calcs });
+    return [...seen.values()];
   }, [dashboard?.tiles]);
+  const databases = useMemo(() => [...new Map(sources.filter((s) => s.source.connection_id).map((s) => [sourceKey(s.source), s.source])).values()], [sources]);
   useEffect(() => {
     let live = true;
-    for (const { key, source } of sources) {
+    for (const { key, source, calcs } of sources) {
       if (fieldsBySource[key]) continue;
-      loadFields(engine, source).then(
+      loadFields(engine, source, calcs).then(
         (found) => live && setFieldsBySource((old) => ({ ...old, [key]: Object.fromEntries(found.fields.map((f) => [f.name, f])) })),
         () => live && setFieldsBySource((old) => ({ ...old, [key]: {} })),
       );
@@ -647,10 +716,8 @@ function Editor({ dashboardId }: { dashboardId: string }) {
             </button>
           </>
         )}
-        {sources.some((s) => s.source.connection_id) && <RefreshDatabases sources={sources.map((s) => s.source).filter((s) => s.connection_id)} />}
-        <button className="ghost small icon-only" onClick={() => window.print()} aria-label="Print or save as PDF" title="Print or save as PDF">
-          <Icon name="download" size={13} />
-        </button>
+        {databases.length > 0 && <RefreshDatabases sources={databases} />}
+        <ShareMenu name={meta?.name ?? "Dashboard"} dashboard={dashboard} filters={filters} fieldsBySource={fieldsBySource} />
       </div>
       <div className="dash-filters">
         <DashboardFilters dashboard={dashboard} change={change} fieldsBySource={fieldsBySource} sources={sources} />

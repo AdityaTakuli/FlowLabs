@@ -7,14 +7,17 @@ import { androidBridge } from "../engine/engine";
 import { Icon } from "./Icon";
 import { UpdateButton } from "./Updates";
 
+/** The F drawn as two streams, the short one ending in the signal dot (scripts/make_icons.py draws
+    the same shapes for the app icons and the favicon). Small sizes get heavier strokes. */
 export function LogoMark({ size = 28 }: { size?: number }) {
+  const small = size < 40;
+  const width = small ? 8 : 7;
   return (
     <span className="logo-mark" style={{ width: size, height: size }} aria-hidden>
-      <svg width={size * 0.64} height={size * 0.64} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
-        <circle cx="6" cy="7" r="3" />
-        <circle cx="18" cy="7" r="3" />
-        <circle cx="12" cy="18" r="3" />
-        <path d="M9 7h6M7.4 9.6l3.2 5.8M16.6 9.6l-3.2 5.8" />
+      <svg width={size * 0.94} height={size * 0.94} viewBox="0 0 64 64" fill="none" strokeLinecap="round">
+        <path d="M46 15H25a9 9 0 0 0-9 9v26" stroke="currentColor" strokeWidth={width} />
+        <path d={small ? "M16 33h14" : "M16 33h17"} stroke="currentColor" strokeWidth={width} />
+        <circle cx={small ? 45.5 : 43.5} cy={33} r={small ? 5.5 : 5} fill="var(--signal)" />
       </svg>
     </span>
   );

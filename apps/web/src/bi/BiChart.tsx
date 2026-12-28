@@ -4,8 +4,8 @@
 import { motion, useReducedMotion } from "motion/react";
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { figure } from "../charts/charts";
-import { markProblem, num, refsOf, resolveMark, TIME_PARTS, valueLabel, type ChartResult, type ChartSpec, type FieldInfo, type Mark, type ResultColumn } from "./spec";
-import { niceDomain, niceTicks, SERIES_COLOURS, shapeHeat, shapePoints, shapeSeries, shapeSlices, type Shaped } from "./shape";
+import { formatNumber, markProblem, refsOf, resolveMark, TIME_PARTS, valueLabel, withFormats, type ChartResult, type ChartSpec, type FieldInfo, type Mark, type ResultColumn } from "./spec";
+import { niceDomain, niceTicks, placedOnly, referenceLines, SERIES_COLOURS, shapeHeat, shapePoints, shapeSeries, shapeSlices, spreadLabels, type DrawnLine, type SeriesData, type Shaped } from "./shape";
 
 const EASE = [0.22, 1, 0.36, 1] as const;
 const CHAR = 6.4; // about how wide a character of axis text is
@@ -95,6 +95,76 @@ function Legend({ items, onPick }: { items: { label: string; colour: string; val
   );
 }
 
+/** A series' values in the format of the measure they are (the first one when colour splits it). */
+function seriesFormat(shaped: Shaped, s: SeriesData): (v: unknown) => string {
+  const format = (shaped.measures.find((m) => m.key === s.key) ?? shaped.measures[0])?.format;
+  return (v) => formatNumber(v, format);
+}
+
+/** A column's values in its format. */
+function columnFormat(column: ResultColumn | null | undefined): (v: unknown) => string {
+  return (v) => formatNumber(v, column?.format);
+}
+
+/** An axis' ticks in the column's format, all written alike (0, 50K, 100K). */
+function tickFormat(column: ResultColumn | null | undefined, ticks: number[]): (v: unknown) => string {
+  const scale = Math.max(0, ...ticks.map((t) => Math.abs(t)));
+  return (v) => formatNumber(v, column?.format, true, scale);
+}
+
+/** Reference lines across the value axis: along "y" they run across the chart (labels at the right
+    end), along "x" up and down it (horizontal bars; labels at the top). */
+/** Room to keep right of a chart for its lines' labels, so they sit beside the lines' ends and
+    never on the data (none on a narrow chart: the labels go inside). */
+function refRoom(drawn: DrawnLine[], width: number): number {
+  if (!drawn.length || width < 360) return 0;
+  return Math.min(130, Math.max(...drawn.map((d) => d.text.length)) * CHAR + 12);
+}
+
+function RefLines({ drawn, scale, along, from, to, edge, animate, outside = false }: { drawn: DrawnLine[]; scale: (v: number) => number; along: "x" | "y"; from: number; to: number; edge: number; animate: boolean; outside?: boolean }) {
+  if (!drawn.length) return null;
+  const colour = (d: DrawnLine) => (d.target ? "var(--signal)" : d.colour ?? "var(--ink)");
+  const at = drawn.map((d) => scale(d.at));
+  // across: beside the line's end (outside) or just above it, below when there is no room above,
+  // kept apart; up and down: labels in rows when close
+  const labelY = along === "y" ? spreadLabels(at.map((y) => (outside ? y + 4 : y - 5 < 11 ? y + 13 : y - 5)), 13, 10, edge - 2) : [];
+  const rows: number[] = [];
+  if (along === "x") {
+    const ends: number[] = [];
+    drawn.forEach((d, i) => {
+      const left = at[i]!;
+      let row = ends.findIndex((end) => end < left - 4);
+      if (row < 0) row = ends.length;
+      ends[row] = left + d.text.length * CHAR + 10;
+      rows.push(row);
+    });
+  }
+  return (
+    <motion.g className="bi-ref" pointerEvents="none" initial={animate ? { opacity: 0 } : false} animate={{ opacity: 1 }} transition={{ delay: animate ? 0.45 : 0, duration: 0.4 }}>
+      {drawn.map((d, i) => {
+        const p = at[i]!;
+        const stroke = colour(d);
+        if (along === "y") {
+          return (
+            <g key={d.key} data-ref={d.target ? "target" : "stat"}>
+              <line x1={from} x2={to} y1={p} y2={p} stroke={stroke} strokeWidth={1.5} strokeDasharray={d.target ? undefined : "5 4"} />
+              <text className="bi-ref-label" x={outside ? to + 6 : to} y={labelY[i]} textAnchor={outside ? "start" : "end"} style={{ fill: stroke }}>{d.text}</text>
+            </g>
+          );
+        }
+        const wide = d.text.length * CHAR + 8;
+        const flip = p + wide > edge;
+        return (
+          <g key={d.key} data-ref={d.target ? "target" : "stat"}>
+            <line x1={p} x2={p} y1={from} y2={to} stroke={stroke} strokeWidth={1.5} strokeDasharray={d.target ? undefined : "5 4"} />
+            <text className="bi-ref-label" x={flip ? p - 4 : p + 4} y={from + 10 + rows[i]! * 13} textAnchor={flip ? "end" : "start"} style={{ fill: stroke }}>{d.text}</text>
+          </g>
+        );
+      })}
+    </motion.g>
+  );
+}
+
 // ------------------------------------------------------------------------------------- bars
 
 function categoryAxisRoom(labels: string[]) {
@@ -114,7 +184,16 @@ function Bars({ shaped, options, width, height, onPick, picked, animate }: Commo
     const v = series[s]!.values[i] ?? 0;
     return percent ? (totals[i] ? v / totals[i]! : 0) : v;
   };
-  const extents: number[] = [];
+  // lines across a 100% chart would all say 100%: they are left out there
+  const drawn = percent
+    ? []
+    : referenceLines(
+        options?.lines,
+        stacked
+          ? [{ values: categories.map((_, i) => series.reduce((a, _s, si) => a + value(si, i), 0)), format: columnFormat(shaped.measures[0]) }]
+          : series.map((s) => ({ values: s.values, colour: s.colour, format: seriesFormat(shaped, s) })),
+      );
+  const extents: number[] = drawn.map((d) => d.at);
   categories.forEach((_, i) => {
     if (stacked) {
       let pos = 0;
@@ -129,7 +208,8 @@ function Bars({ shaped, options, width, height, onPick, picked, animate }: Commo
   });
   const [lo, hi] = percent ? [0, 1] : niceDomain(extents);
   const ticks = niceTicks(lo, hi, horizontal ? 4 : Math.max(2, Math.min(5, Math.floor(height / 50))));
-  const fmtTick = (v: number) => (percent ? `${Math.round(v * 100)}%` : num(v));
+  const valueTick = tickFormat(shaped.measures[0], ticks);
+  const fmtTick = (v: number) => (percent ? `${Math.round(v * 100)}%` : valueTick(v));
   const legend = series.length > 1 ? series.map((s) => ({ label: s.name, colour: s.colour, value: s.value })) : [];
   const pickSplit = split && onPick ? (v: unknown) => onPick({ column: split, value: v }) : undefined;
   const legendH = legend.length ? 26 : 0;
@@ -140,7 +220,7 @@ function Bars({ shaped, options, width, height, onPick, picked, animate }: Commo
       <>
         <div className="bi-tip-title">{categories[i]!.label}</div>
         {series.map((s, si) => (
-          <TipRow key={s.key} colour={series.length > 1 ? s.colour : undefined} label={s.name} value={s.values[i] === null ? "–" : `${num(s.values[i])}${percent && totals[i] ? ` (${Math.round((value(si, i)) * 100)}%)` : ""}`} />
+          <TipRow key={s.key} colour={series.length > 1 ? s.colour : undefined} label={s.name} value={s.values[i] === null ? "–" : `${seriesFormat(shaped, s)(s.values[i])}${percent && totals[i] ? ` (${Math.round((value(si, i)) * 100)}%)` : ""}`} />
         ))}
       </>,
     );
@@ -209,6 +289,7 @@ function Bars({ shaped, options, width, height, onPick, picked, animate }: Commo
                 </g>
               );
             })}
+            <RefLines drawn={drawn} scale={sx} along="x" from={P.t} to={P.t + innerH} edge={width - P.r} animate={animate} />
           </svg>
         </div>
         <Legend items={legend} onPick={pickSplit} />
@@ -218,7 +299,8 @@ function Bars({ shaped, options, width, height, onPick, picked, animate }: Commo
   }
 
   const left = Math.max(...ticks.map((t) => fmtTick(t).length)) * CHAR + 14;
-  const P = { l: left, r: 10, t: 10, b: 24 };
+  const room = refRoom(drawn, width);
+  const P = { l: left, r: 10 + room, t: 10, b: 24 };
   const innerW = width - P.l - P.r;
   const band = innerW / Math.max(1, categories.length);
   const groupGap = binned ? Math.min(2, band * 0.1) : band * Math.min(0.36, 0.18 + 2 / Math.max(4, categories.length));
@@ -275,11 +357,12 @@ function Bars({ shaped, options, width, height, onPick, picked, animate }: Commo
                 );
               })}
               {binned
-                ? (i % every === 0) && <text x={P.l + i * band} y={H - P.b + 14} textAnchor="middle">{num(c.value)}</text>
+                ? (i % every === 0) && <text x={P.l + i * band} y={H - P.b + 14} textAnchor="middle">{columnFormat(axis)(c.value)}</text>
                 : (i % every === 0) && <text x={P.l + (i + 0.5) * band} y={H - P.b + 14} textAnchor="middle" className="bi-cat">{shorten(c.label, band * every - 6)}</text>}
             </g>
           );
         })}
+        <RefLines drawn={drawn} scale={sy} along="y" from={P.l} to={width - P.r} edge={H - P.b} animate={animate} outside={room > 0} />
       </svg>
       <Legend items={legend} onPick={pickSplit} />
       {tip.view}
@@ -293,13 +376,14 @@ function linePath(points: [number, number][]): string {
   return points.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join("");
 }
 
-function Lines({ shaped, area, options, width, height, onPick, picked, animate }: Common & { shaped: Shaped; area: boolean; options: ChartSpec["options"] }) {
+function Lines({ shaped: given, area, options, width, height, onPick, picked, animate }: Common & { shaped: Shaped; area: boolean; options: ChartSpec["options"] }) {
   const tip = useTip();
   const [hover, setHover] = useState<number | null>(null);
+  const timeAxis = given.axis?.type === "date" && !(given.axis.time && TIME_PARTS.includes(given.axis.time));
+  const numericAxis = (given.axis?.type === "integer" || given.axis?.type === "number") && !(given.axis.time && TIME_PARTS.includes(given.axis.time));
+  const shaped = timeAxis || numericAxis ? placedOnly(given) : given;
   const { categories, series, axis, split } = shaped;
   const stacked = area && series.length > 1 && options?.stacked !== false;
-  const timeAxis = axis?.type === "date" && !(axis.time && TIME_PARTS.includes(axis.time));
-  const numericAxis = (axis?.type === "integer" || axis?.type === "number") && !(axis.time && TIME_PARTS.includes(axis.time));
   const positions = categories.map((c, i) => (timeAxis ? Date.parse(String(c.value)) : numericAxis && typeof c.value === "number" ? c.value : i));
   const continuous = (timeAxis || numericAxis) && positions.every((p) => Number.isFinite(p));
   const xs = continuous ? positions : categories.map((_, i) => i);
@@ -313,13 +397,21 @@ function Lines({ shaped, area, options, width, height, onPick, picked, animate }
     }),
   );
   const values = layers.flatMap((l) => l.flatMap(([a, b]) => (b === null ? [] : [a, b])));
-  const [lo, hi] = niceDomain(values, area);
+  const drawn = referenceLines(
+    options?.lines,
+    stacked
+      ? [{ values: stackTop, format: columnFormat(shaped.measures[0]) }]
+      : series.map((s) => ({ values: s.values, colour: s.colour, format: seriesFormat(shaped, s) })),
+  );
+  const [lo, hi] = niceDomain([...values, ...drawn.map((d) => d.at)], area);
   const legend = series.length > 1 ? series.map((s) => ({ label: s.name, colour: s.colour, value: s.value })) : [];
   const legendH = legend.length ? 26 : 0;
   const H = Math.max(80, height - legendH);
   const ticks = niceTicks(lo, hi, Math.max(2, Math.min(5, Math.floor(H / 50))));
-  const left = Math.max(...ticks.map((t) => num(t).length)) * CHAR + 14;
-  const P = { l: left, r: 14, t: 10, b: 24 };
+  const yFormat = tickFormat(shaped.measures[0], ticks);
+  const left = Math.max(...ticks.map((t) => yFormat(t).length)) * CHAR + 14;
+  const room = refRoom(drawn, width);
+  const P = { l: left, r: 14 + room, t: 10, b: 24 };
   const x0 = Math.min(...xs);
   const x1 = Math.max(...xs);
   const sx = (v: number) => (x1 === x0 ? (width + P.l - P.r) / 2 : P.l + ((v - x0) / (x1 - x0)) * (width - P.l - P.r));
@@ -359,7 +451,7 @@ function Lines({ shaped, area, options, width, height, onPick, picked, animate }
             <>
               <div className="bi-tip-title">{categories[i]?.label}</div>
               {series.map((s) => (
-                <TipRow key={s.key} colour={series.length > 1 ? s.colour : undefined} label={s.name} value={num(s.values[i])} />
+                <TipRow key={s.key} colour={series.length > 1 ? s.colour : undefined} label={s.name} value={seriesFormat(shaped, s)(s.values[i])} />
               ))}
             </>,
           );
@@ -373,12 +465,12 @@ function Lines({ shaped, area, options, width, height, onPick, picked, animate }
         {ticks.map((t) => (
           <g key={t}>
             <line className="gridline" x1={P.l} x2={width - P.r} y1={sy(t)} y2={sy(t)} />
-            <text x={P.l - 7} y={sy(t) + 3} textAnchor="end">{num(t)}</text>
+            <text x={P.l - 7} y={sy(t) + 3} textAnchor="end">{yFormat(t)}</text>
           </g>
         ))}
         <line className="axis" x1={P.l} x2={width - P.r} y1={H - P.b} y2={H - P.b} />
         {numericTicks
-          ? numericTicks.map((t) => <text key={t} x={sx(t)} y={H - P.b + 14} textAnchor="middle">{num(t)}</text>)
+          ? numericTicks.map((t) => <text key={t} x={sx(t)} y={H - P.b + 14} textAnchor="middle">{tickFormat(axis, numericTicks)(t)}</text>)
           : categories.map((c, i) => (shownLabels.has(i) ? <text key={i} x={sx(xs[i]!)} y={H - P.b + 14} textAnchor="middle" className="bi-cat">{shorten(c.label, labelRoom)}</text> : null))}
         {[...series].map((s, si) => ({ s, si })).reverse().map(({ s, si }) => {
           const pts = layers[si]!.map(([, top], i) => (top === null ? null : ([sx(xs[i]!), sy(top)] as [number, number])));
@@ -410,6 +502,7 @@ function Lines({ shaped, area, options, width, height, onPick, picked, animate }
             </g>
           );
         })}
+        <RefLines drawn={drawn} scale={sy} along="y" from={P.l} to={width - P.r} edge={H - P.b} animate={animate} outside={room > 0} />
         {hover !== null && xs[hover] !== undefined && (
           <g pointerEvents="none">
             <line x1={sx(xs[hover]!)} x2={sx(xs[hover]!)} y1={P.t} y2={H - P.b} stroke="var(--rule-strong)" />
@@ -428,18 +521,23 @@ function Lines({ shaped, area, options, width, height, onPick, picked, animate }
 
 // ------------------------------------------------------------------------------------ scatter
 
-function ScatterPlot({ result, width, height, onPick, picked, animate }: Common & { result: ChartResult }) {
+function ScatterPlot({ result, options, width, height, onPick, picked, animate }: Common & { result: ChartResult; options: ChartSpec["options"] }) {
   const tip = useTip();
   const shaped = useMemo(() => shapePoints(result), [result]);
   const { points, groups, x, y, colour, size } = shaped;
   const legend = groups.map((g) => ({ label: g.label, colour: g.colour, value: g.value }));
   const legendH = legend.length > 1 ? 26 : 0;
   const H = Math.max(80, height - legendH);
-  const [ylo, yhi] = niceDomain(points.map((p) => p.y), false);
+  const fx = columnFormat(x);
+  const fy = columnFormat(y);
+  const drawn = referenceLines(options?.lines, [{ values: points.map((p) => p.y), format: fy }]);
+  const [ylo, yhi] = niceDomain([...points.map((p) => p.y), ...drawn.map((d) => d.at)], false);
   const [xlo, xhi] = niceDomain(points.map((p) => p.x), false);
   const yt = niceTicks(ylo, yhi, Math.max(2, Math.min(5, Math.floor(H / 50))));
-  const left = Math.max(...yt.map((t) => num(t).length)) * CHAR + 14;
-  const P = { l: left, r: 14, t: 10, b: 34 };
+  const yTick = tickFormat(y, yt);
+  const left = Math.max(...yt.map((t) => yTick(t).length)) * CHAR + 14;
+  const room = refRoom(drawn, width);
+  const P = { l: left, r: 14 + room, t: 10, b: 34 };
   const xt = niceTicks(xlo, xhi, Math.max(2, Math.floor((width - P.l - P.r) / 90)));
   const sx = (v: number) => P.l + ((v - xlo) / (xhi - xlo || 1)) * (width - P.l - P.r);
   const sy = (v: number) => H - P.b - ((v - ylo) / (yhi - ylo || 1)) * (H - P.t - P.b);
@@ -455,11 +553,11 @@ function ScatterPlot({ result, width, height, onPick, picked, animate }: Common 
         {yt.map((t) => (
           <g key={t}>
             <line className="gridline" x1={P.l} x2={width - P.r} y1={sy(t)} y2={sy(t)} />
-            <text x={P.l - 7} y={sy(t) + 3} textAnchor="end">{num(t)}</text>
+            <text x={P.l - 7} y={sy(t) + 3} textAnchor="end">{yTick(t)}</text>
           </g>
         ))}
         {xt.map((t) => (
-          <text key={t} x={sx(t)} y={H - P.b + 14} textAnchor="middle">{num(t)}</text>
+          <text key={t} x={sx(t)} y={H - P.b + 14} textAnchor="middle">{tickFormat(x, xt)(t)}</text>
         ))}
         <line className="axis" x1={P.l} x2={width - P.r} y1={H - P.b} y2={H - P.b} />
         <text x={(width + P.l) / 2} y={H - 4} textAnchor="middle">{x?.label}</text>
@@ -484,10 +582,10 @@ function ScatterPlot({ result, width, height, onPick, picked, animate }: Common 
                 tip.show(
                   e,
                   <>
-                    {colour && <div className="bi-tip-title">{colour.role === "dimension" ? valueLabel(p.group, colour) : `${colour.label}: ${num(p.row[result.columns.indexOf(colour)])}`}</div>}
-                    <TipRow label={x?.label} value={num(p.x)} />
-                    <TipRow label={y?.label} value={num(p.y)} />
-                    {size && <TipRow label={size.label} value={num(p.size)} />}
+                    {colour && <div className="bi-tip-title">{colour.role === "dimension" ? valueLabel(p.group, colour) : `${colour.label}: ${columnFormat(colour)(p.row[result.columns.indexOf(colour)])}`}</div>}
+                    <TipRow label={x?.label} value={fx(p.x)} />
+                    <TipRow label={y?.label} value={fy(p.y)} />
+                    {size && <TipRow label={size.label} value={columnFormat(size)(p.size)} />}
                     {details.map(({ c, i: di }) => <TipRow key={c.key} label={c.label} value={valueLabel(p.row[di], c)} />)}
                   </>,
                 )
@@ -496,6 +594,7 @@ function ScatterPlot({ result, width, height, onPick, picked, animate }: Common 
             />
           );
         })}
+        <RefLines drawn={drawn} scale={sy} along="y" from={P.l} to={width - P.r} edge={H - P.b} animate={animate} outside={room > 0} />
       </svg>
       <Legend items={legend} onPick={colour?.role === "dimension" && onPick ? (v) => onPick({ column: colour, value: v }) : undefined} />
       {tip.view}
@@ -544,7 +643,7 @@ function Donut({ result, options, width, height, onPick, picked, animate }: Comm
               transition={{ delay: Math.min(0.5, i * 0.05), duration: 0.45, ease: EASE }}
               onMouseMove={(e) => {
                 setHover(i);
-                tip.show(e, <TipRow colour={s.colour} label={s.label} value={`${num(s.amount)} · ${Math.round((s.amount / (total || 1)) * 100)}%`} />);
+                tip.show(e, <TipRow colour={s.colour} label={s.label} value={`${columnFormat(measure)(s.amount)} · ${Math.round((s.amount / (total || 1)) * 100)}%`} />);
               }}
               onClick={() => category && !s.other && onPick?.({ column: category, value: s.value })}
             />
@@ -553,7 +652,7 @@ function Donut({ result, options, width, height, onPick, picked, animate }: Comm
         {r0 > 30 && (
           <foreignObject x={r1 - r0} y={r1 - 26} width={r0 * 2} height={52}>
             <div className="bi-donut-centre">
-              <div className="figure" style={{ fontSize: Math.max(14, Math.min(30, r0 / 2.6)) }}>{figure(num(shown ? shown.amount : total))}</div>
+              <div className="figure" style={{ fontSize: Math.max(14, Math.min(30, r0 / 2.6)) }}>{figure(columnFormat(measure)(shown ? shown.amount : total))}</div>
               <div className="faint ellipsis">{shown ? shown.label : measure?.agg === "sum" || measure?.agg === "count" ? "Total" : measure?.label}</div>
             </div>
           </foreignObject>
@@ -609,7 +708,7 @@ function HeatGrid({ result, width, height, onPick, picked, animate }: Common & {
               const fade = (columnColumn && !isPicked(picked, columnColumn.key, c.value)) || (rowColumn && !isPicked(picked, rowColumn.key, r.value));
               return (
                 <g key={`${i}-${j}`} className={onPick ? "pickable" : undefined} opacity={fade ? 0.3 : 1}
-                  onMouseMove={(e) => tip.show(e, <><div className="bi-tip-title">{r.label} · {c.label}</div><TipRow label={measure?.label} value={has ? num(v) : "–"} /></>)}
+                  onMouseMove={(e) => tip.show(e, <><div className="bi-tip-title">{r.label} · {c.label}</div><TipRow label={measure?.label} value={has ? columnFormat(measure)(v) : "–"} /></>)}
                   onClick={() => columnColumn && onPick?.({ column: columnColumn, value: c.value })}
                 >
                   <motion.rect
@@ -625,7 +724,7 @@ function HeatGrid({ result, width, height, onPick, picked, animate }: Common & {
                   />
                   {has && cw > 34 && ch > 16 && (
                     <text x={left + j * cw + cw / 2} y={top + i * ch + ch / 2 + 3.5} textAnchor="middle" style={{ fill: strong ? "#fff" : "var(--text-dim)", fontWeight: strong ? 600 : 400 }}>
-                      {num(v)}
+                      {columnFormat(measure)(v)}
                     </text>
                   )}
                 </g>
@@ -718,7 +817,7 @@ function Kpis({ result, width, height }: Common & { result: ChartResult }) {
         return (
           <div key={s.key} className="bi-kpi">
             {count > 1 && <div className="bi-kpi-label ellipsis">{s.name}</div>}
-            <div className="figure bi-kpi-value" style={{ fontSize: big }}>{figure(num(shown))}</div>
+            <div className="figure bi-kpi-value" style={{ fontSize: big }}>{figure(seriesFormat(shaped, s)(shown))}</div>
             {trend && (
               <div className="bi-kpi-sub">
                 {change !== null && <span className={change >= 0 ? "ok-text" : "error-text"}>{change >= 0 ? "▲" : "▼"} {Math.abs(change * 100).toFixed(1)}%</span>}
@@ -758,7 +857,8 @@ export function BiChart({
   const [ref, box] = useBox<HTMLDivElement>();
   const mark = resolveMark(spec, fields) as Exclude<Mark, "auto">;
   const problem = markProblem(mark, spec);
-  const shaped = useMemo(() => (result ? shapeSeries(result) : null), [result]);
+  const formatted = useMemo(() => (result ? withFormats(result, spec) : null), [result, spec]);
+  const shaped = useMemo(() => (formatted ? shapeSeries(formatted) : null), [formatted]);
   const common: Common = { width: box.width, height: box.height, onPick, picked, animate };
   let body: ReactNode = null;
   if (!refsOf(spec).length) body = <p className="bi-empty">Click a field on the left, or drag it onto a shelf.</p>;
@@ -768,11 +868,11 @@ export function BiChart({
   else if (box.width > 0 && box.height > 0) {
     if (mark === "bar") body = <Bars {...common} shaped={shaped!} options={spec.options} />;
     else if (mark === "line" || mark === "area") body = <Lines {...common} shaped={shaped!} area={mark === "area"} options={spec.options} />;
-    else if (mark === "scatter") body = <ScatterPlot {...common} result={result} />;
-    else if (mark === "pie") body = <Donut {...common} result={result} options={spec.options} />;
-    else if (mark === "heatmap") body = <HeatGrid {...common} result={result} />;
-    else if (mark === "kpi") body = <Kpis {...common} result={result} />;
-    else body = <ResultTable {...common} result={result} />;
+    else if (mark === "scatter") body = <ScatterPlot {...common} result={formatted!} options={spec.options} />;
+    else if (mark === "pie") body = <Donut {...common} result={formatted!} options={spec.options} />;
+    else if (mark === "heatmap") body = <HeatGrid {...common} result={formatted!} />;
+    else if (mark === "kpi") body = <Kpis {...common} result={formatted!} />;
+    else body = <ResultTable {...common} result={formatted!} />;
   }
   return (
     <div ref={ref} className="bi-chart" data-mark={mark}>

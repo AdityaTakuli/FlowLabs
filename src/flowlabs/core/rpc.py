@@ -218,9 +218,9 @@ METHODS: dict[str, Callable[[Engine, dict[str, Any]], Any]] = {
     "datasets.export": lambda e, p: datasets.export(e.ws, _p(p, "dataset_id"), _p(p, "format")),
     # workbooks (spreadsheets); the app calculates them, the engine keeps them (sheets.py)
     # charts and dashboards (bi.py): the app draws them, the engine runs their queries and keeps them
-    "bi.fields": lambda e, p: bi.fields(e.ws, _p(p, "source")),
+    "bi.fields": lambda e, p: bi.fields(e.ws, _p(p, "source"), p.get("calcs")),
     "bi.values": lambda e, p: bi.values(e.ws, _p(p, "source"), str(_p(p, "field")), str(p.get("search") or ""),
-                                        p.get("time")),
+                                        p.get("time"), p.get("calcs")),
     "bi.query": lambda e, p: bi.query(e.ws, _p(p, "spec"), p.get("filters")),
     "bi.query_many": lambda e, p: bi.query_many(e.ws, _p(p, "items")),
     "bi.refresh": lambda e, p: bi.refresh(e.ws, _p(p, "source")),

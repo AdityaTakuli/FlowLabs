@@ -6,7 +6,7 @@ import { useApp } from "../context";
 import { Icon } from "../components/Icon";
 import { Segmented, Spinner } from "../components/ui";
 import { Popover } from "./Popover";
-import { filterLabel, isChecked, newFilterFor, num, toggleValue, usesRange, valueLabel, type ChartSource, type FieldInfo, type Filter } from "./spec";
+import { filterLabel, isChecked, newFilterFor, num, toggleValue, usesRange, valueLabel, type Calc, type ChartSource, type FieldInfo, type Filter } from "./spec";
 import { TypeGlyph } from "./glyphs";
 
 export { newFilterFor };
@@ -21,7 +21,7 @@ interface Values {
   nulls: number;
 }
 
-function ValueList({ filter, source, field, onChange }: { filter: Filter; source: ChartSource; field?: FieldInfo; onChange: (filter: Filter) => void }) {
+function ValueList({ filter, source, calcs, field, onChange }: { filter: Filter; source: ChartSource; calcs?: Calc[]; field?: FieldInfo; onChange: (filter: Filter) => void }) {
   const { engine } = useApp();
   const [search, setSearch] = useState("");
   const [data, setData] = useState<Values | null>(null);
@@ -29,7 +29,7 @@ function ValueList({ filter, source, field, onChange }: { filter: Filter; source
   useEffect(() => {
     let live = true;
     const timer = setTimeout(() => {
-      engine.call<Values>("bi.values", { source, field: filter.field, search, time: filter.time ?? null }).then(
+      engine.call<Values>("bi.values", { source, field: filter.field, search, time: filter.time ?? null, calcs: calcs?.length ? calcs : null }).then(
         (found) => live && setData(found),
         (e: Error) => live && setError(e.message),
       );
@@ -39,7 +39,7 @@ function ValueList({ filter, source, field, onChange }: { filter: Filter; source
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the source's identity is its content
-  }, [engine, JSON.stringify(source), filter.field, filter.time, search]);
+  }, [engine, JSON.stringify(source), JSON.stringify(calcs ?? []), filter.field, filter.time, search]);
   const column = { type: (data?.type ?? field?.type ?? "text") as FieldInfo["type"], time: filter.time ?? null, bin: filter.bin ?? null, role: "dimension" as const };
   return (
     <div className="bi-values">
@@ -79,17 +79,17 @@ function ValueList({ filter, source, field, onChange }: { filter: Filter; source
   );
 }
 
-function RangeEditor({ filter, source, field, onChange }: { filter: Filter; source: ChartSource; field?: FieldInfo; onChange: (filter: Filter) => void }) {
+function RangeEditor({ filter, source, calcs, field, onChange }: { filter: Filter; source: ChartSource; calcs?: Calc[]; field?: FieldInfo; onChange: (filter: Filter) => void }) {
   const { engine } = useApp();
   const [bounds, setBounds] = useState<{ min: unknown; max: unknown } | null>(null);
   useEffect(() => {
     let live = true;
-    engine.call<Values>("bi.values", { source, field: filter.field }).then((found) => live && setBounds({ min: found.min, max: found.max }), () => undefined);
+    engine.call<Values>("bi.values", { source, field: filter.field, calcs: calcs?.length ? calcs : null }).then((found) => live && setBounds({ min: found.min, max: found.max }), () => undefined);
     return () => {
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the source's identity is its content
-  }, [engine, JSON.stringify(source), filter.field]);
+  }, [engine, JSON.stringify(source), JSON.stringify(calcs ?? []), filter.field]);
   const date = field?.type === "date";
   const show = (v: unknown) => (v === null || v === undefined ? "" : date ? String(v).slice(0, 10) : String(v));
   const read = (text: string) => (text === "" ? null : date ? text : Number(text));
@@ -112,7 +112,7 @@ function RangeEditor({ filter, source, field, onChange }: { filter: Filter; sour
   );
 }
 
-export function FilterPanel({ filter, source, field, onChange }: { filter: Filter; source: ChartSource; field?: FieldInfo; onChange: (filter: Filter) => void }) {
+export function FilterPanel({ filter, source, calcs, field, onChange }: { filter: Filter; source: ChartSource; calcs?: Calc[]; field?: FieldInfo; onChange: (filter: Filter) => void }) {
   const range = usesRange(field);
   const mode = filter.op === "contains" ? "contains" : filter.op === "null" || filter.op === "not_null" ? "empty" : filter.op === "range" ? "range" : "values";
   const options = [
@@ -137,8 +137,8 @@ export function FilterPanel({ filter, source, field, onChange }: { filter: Filte
           else onChange({ field: filter.field, op: "not_null" });
         }}
       />
-      {mode === "range" && <RangeEditor filter={filter} source={source} field={field} onChange={onChange} />}
-      {mode === "values" && <ValueList filter={filter} source={source} field={field} onChange={onChange} />}
+      {mode === "range" && <RangeEditor filter={filter} source={source} calcs={calcs} field={field} onChange={onChange} />}
+      {mode === "values" && <ValueList filter={filter} source={source} calcs={calcs} field={field} onChange={onChange} />}
       {mode === "contains" && (
         <label className="bi-range">
           Text
@@ -159,7 +159,7 @@ export function FilterPanel({ filter, source, field, onChange }: { filter: Filte
   );
 }
 
-export function FilterChip({ filter, source, field, onChange, onRemove, startOpen, label }: { filter: Filter; source: ChartSource; field?: FieldInfo; onChange: (filter: Filter) => void; onRemove: () => void; startOpen?: boolean; label?: string }) {
+export function FilterChip({ filter, source, calcs, field, onChange, onRemove, startOpen, label }: { filter: Filter; source: ChartSource; calcs?: Calc[]; field?: FieldInfo; onChange: (filter: Filter) => void; onRemove: () => void; startOpen?: boolean; label?: string }) {
   const [open, setOpen] = useState(Boolean(startOpen));
   const anchor = useRef<HTMLButtonElement>(null);
   return (
@@ -173,7 +173,7 @@ export function FilterChip({ filter, source, field, onChange, onRemove, startOpe
       </button>
       {open && (
         <Popover anchor={anchor} onClose={() => setOpen(false)} width={290}>
-          <FilterPanel filter={filter} source={source} field={field} onChange={onChange} />
+          <FilterPanel filter={filter} source={source} calcs={calcs} field={field} onChange={onChange} />
         </Popover>
       )}
     </span>

@@ -61,7 +61,8 @@ export function androidBridge(): AndroidBridge | null {
   return (window as unknown as { FlowLabsAndroid?: AndroidBridge }).FlowLabsAndroid ?? null;
 }
 
-async function saveBlob(blob: Blob, name: string) {
+/** Save a file made in the page (a download in a browser, a file on Android). */
+export async function saveBlob(blob: Blob, name: string) {
   const bridge = androidBridge();
   if (bridge) {
     const data = await new Promise<string>((resolve, reject) => {
