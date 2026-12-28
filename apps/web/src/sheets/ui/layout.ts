@@ -103,3 +103,11 @@ export function hit(layout: Layout, x: number, y: number, scrollX: number, scrol
   const sy = py < layout.frozenH ? py : py + scrollY;
   return { row: layout.rows.at(Math.max(0, sy)), col: layout.cols.at(Math.max(0, sx)), inHeaderRow: y < hh, inHeaderCol: x < hw };
 }
+
+/** A floating box's place while it is dragged (or its size, from the corner). */
+export function dragBox(moving: { dx: number; dy: number; resize: boolean; start: { x: number; y: number; w: number; h: number } }, e: { clientX: number; clientY: number }, minW: number, minH: number) {
+  const dx = e.clientX - moving.dx;
+  const dy = e.clientY - moving.dy;
+  const s = moving.start;
+  return moving.resize ? { x: s.x, y: s.y, w: Math.max(minW, s.w + dx), h: Math.max(minH, s.h + dy) } : { x: Math.max(0, s.x + dx), y: Math.max(0, s.y + dy), w: s.w, h: s.h };
+}

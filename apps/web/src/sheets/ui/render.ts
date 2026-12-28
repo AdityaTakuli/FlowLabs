@@ -1,9 +1,10 @@
 // Drawing a sheet on a canvas: cells with their formats, fonts, fills, borders and text overflow,
-// gridlines, headers, frozen panes, the selection and the fill handle.
+// gridlines, sparklines, headers, frozen panes, the selection and the fill handle.
 import { type Area, colName, key, keyCol, keyRow } from "../engine/address";
 import { isError } from "../engine/values";
-import type { BorderEdge, Sheet, Style, Workbook } from "../engine/workbook";
+import type { BorderEdge, Sheet, Sparkline, SparklineGroup, Style, Workbook } from "../engine/workbook";
 import { conditionalLooks, TABLE_STYLES, validationAt, type CondLook } from "../engine/features";
+import { sparklineIndex, sparklineScale, sparklineShape, sparklineValues } from "../engine/sparklines";
 import { cellRect, HEADER_H, HEADER_W, type Layout } from "./layout";
 
 export interface Theme {
@@ -146,6 +147,38 @@ interface Region {
   clip: { x: number; y: number; w: number; h: number };
 }
 
+const luminance = (hex: string) => {
+  const n = parseInt(hex.replace("#", "").padEnd(6, "0").slice(0, 6), 16);
+  const ch = (v: number) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255);
+};
+const legibleCache = new Map<string, string>();
+/** A colour that shows on the background: files made for white sheets often use navy, which
+ * disappears on a black one, so it is lightened on screen (the file keeps its colour). */
+export function legible(color: string, bg: string): string {
+  if (!/^#[0-9a-f]{6}$/i.test(color) || !/^#[0-9a-f]{6}$/i.test(bg)) return color;
+  const id = color + bg;
+  let found = legibleCache.get(id);
+  if (found) return found;
+  const back = luminance(bg);
+  const ratio = (c: string) => {
+    const l = luminance(c);
+    return (Math.max(l, back) + 0.05) / (Math.min(l, back) + 0.05);
+  };
+  found = color;
+  const toward = back < 0.5 ? 255 : 0;
+  const n = parseInt(color.slice(1), 16);
+  for (let k = 1; k <= 10 && ratio(found) < 3; k++) {
+    const mix = (v: number) => Math.round(v + (toward - v) * k * 0.08);
+    found = "#" + [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => mix(v).toString(16).padStart(2, "0")).join("");
+  }
+  legibleCache.set(id, found);
+  return found;
+}
+
 export function draw(
   canvas: HTMLCanvasElement,
   wb: Workbook,
@@ -215,6 +248,8 @@ export function draw(
   };
   const mergeIndex = new Map<number, Area>();
   for (const m of sheet.merges) for (let r = m.r1; r <= m.r2; r++) for (let c = m.c1; c <= m.c2; c++) mergeIndex.set(key(r, c), m);
+  const sparks = sheet.sparklines.length ? sparklineIndex(sheet) : null;
+  const groupScales = new Map<string, { min: number; max: number }>();
 
   for (const region of regions) {
     ctx.save();
@@ -235,6 +270,59 @@ export function draw(
     if (table?.fill && !own.fill && !look?.style?.fill) merged.fill = table.fill;
     if (table?.color && !own.color && !look?.style?.color) merged.color = table.color;
     return merged;
+  }
+
+  function drawSparkline(box: { x: number; y: number; w: number; h: number }, group: SparklineGroup, item: Sparkline) {
+    const pad = Math.max(2, Math.round(3 * zoom));
+    const w = box.w - pad * 2;
+    const h = box.h - pad * 2;
+    if (w < 4 || h < 4) return;
+    const values = sparklineValues(wb, sheet, group, item);
+    if (!values) return;
+    const shape = sparklineShape(values, group, sparklineScale(wb, sheet, group, values, groupScales), w, h);
+    const x0 = box.x + pad;
+    const y0 = box.y + pad;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(box.x + 1, box.y + 1, box.w - 1, box.h - 1);
+    ctx.clip();
+    if (shape.axis !== null) {
+      // Excel's default axis is black: on a dark sheet it takes the dim text colour
+      ctx.strokeStyle = group.axisColor && group.axisColor.toLowerCase() !== "#000000" ? group.axisColor : theme.dim;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x0, Math.round(y0 + shape.axis) + 0.5);
+      ctx.lineTo(x0 + w, Math.round(y0 + shape.axis) + 0.5);
+      ctx.stroke();
+    }
+    for (const b of shape.bars) {
+      ctx.fillStyle = legible(b.color, theme.bg);
+      ctx.fillRect(x0 + b.x, y0 + b.y, b.w, b.h);
+    }
+    const lineWidth = Math.max(1, ((group.weight ?? 0.75) * 4) / 3) * zoom;
+    ctx.strokeStyle = legible(group.color, theme.bg);
+    ctx.fillStyle = legible(group.color, theme.bg);
+    ctx.lineWidth = lineWidth;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    for (const piece of shape.lines) {
+      if (piece.length === 1) {
+        ctx.beginPath();
+        ctx.arc(x0 + piece[0]![0], y0 + piece[0]![1], lineWidth, 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
+      ctx.beginPath();
+      piece.forEach(([px, py], i) => (i ? ctx.lineTo(x0 + px, y0 + py) : ctx.moveTo(x0 + px, y0 + py)));
+      ctx.stroke();
+    }
+    for (const pt of shape.points) {
+      ctx.fillStyle = legible(pt.color, theme.bg);
+      ctx.beginPath();
+      ctx.arc(x0 + pt.x, y0 + pt.y, Math.max(1.75, lineWidth * 1.25), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
   function drawRegion(region: Region) {
@@ -278,6 +366,16 @@ export function draw(
         ctx.fillRect(box.x + 1, box.y + 1, box.w - 1, box.h - 1);
       }
     }
+    // sparklines, under the cells' text
+    if (sparks)
+      for (const [k, { group, item }] of sparks) {
+        const r = keyRow(k);
+        const c = keyCol(k);
+        if (r < r1 || r > r2 || c < c1 || c > c2 || rows.size(r) === 0 || cols.size(c) === 0) continue;
+        const m = mergeIndex.get(k);
+        if (m && (m.r1 !== r || m.c1 !== c)) continue;
+        drawSparkline(m ? rect(m.r1, m.c1, m.r2 - m.r1 + 1, m.c2 - m.c1 + 1) : rect(r, c), group, item);
+      }
     // values
     for (let r = r1; r <= r2; r++) {
       const rh = rows.size(r);

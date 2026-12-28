@@ -1,18 +1,22 @@
 // The spreadsheet's data screens: the AutoFilter menu, drop-down lists, Sort, Data Validation,
-// Conditional Formatting, Text to Columns, Remove Duplicates, Tables, PivotTables, charts and Paste Special.
+// Conditional Formatting, Text to Columns, Remove Duplicates, Tables, PivotTables, charts and Paste Special
+// (sparklines and slicers have their own files).
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { type Area, cellName, colName, parseArea, quoteSheet } from "../engine/address";
 import type { PasteMode } from "../engine/fill";
 import {
-  AGG_LABELS, buildPivot, chartData, chartSource, columnValues, createTable, pivotFields, region, removeDuplicates, setColumnFilter, sortRange, TABLE_STYLES, targetArea, textToColumns, uid, type SortKey,
+  AGG_LABELS, buildPivot, chartData, chartSource, columnValues, createTable, pivotFields, rangeOnSheet as chartRange, region, removeDuplicates, setColumnFilter, sortRange, TABLE_STYLES, targetArea, textToColumns, uid, type SortKey,
 } from "../engine/features";
 import { formatValue } from "../engine/format";
-import type { ChartDef, Conditional, FilterSpec, PivotDef, Sheet, Validation, Workbook } from "../engine/workbook";
+import type { ChartDef, Conditional, FilterSpec, PivotDef, Sheet, SlicerDef, SparklineGroup, Validation, Workbook } from "../engine/workbook";
 import { Modal } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import { isHeaderRow } from "./commands";
+import { dragBox } from "./layout";
 import type { Selection } from "./render";
+import { SparklineDialog } from "./sparklines";
+import { InsertSlicerDialog, SlicerDialog } from "./slicers";
 
 // ------------------------------------------------------------------------------ small popovers
 
@@ -185,6 +189,8 @@ export type DataDialog =
   | { kind: "table" }
   | { kind: "pivot" }
   | { kind: "chart"; chart?: ChartDef }
+  | { kind: "sparklines"; edit?: { group: SparklineGroup; row: number; col: number } }
+  | { kind: "slicer"; slicer?: SlicerDef }
   | { kind: "paste" };
 
 interface Props {
@@ -207,6 +213,8 @@ export function DataDialogs({ dialog, onPaste, onPivot, onSwitch, ...p }: Props 
     case "table": return <TableDialog {...p} />;
     case "pivot": return <PivotDialog {...p} onPivot={onPivot} onSwitch={onSwitch} />;
     case "chart": return <ChartDialog {...p} chart={dialog.chart} />;
+    case "sparklines": return <SparklineDialog {...p} edit={dialog.edit} />;
+    case "slicer": return dialog.slicer ? <SlicerDialog {...p} slicer={dialog.slicer} /> : <InsertSlicerDialog {...p} />;
     case "paste": return <PasteSpecial onClose={p.onClose} onPaste={onPaste} />;
   }
 }
@@ -737,16 +745,6 @@ const CHART_KINDS: { id: ChartDef["kind"]; label: string }[] = [
 
 /** "A1:C10" or "Data!A1:C10" ('My data'!A1:C10): the area and the sheet it is on (null: this one).
     undefined when it is not a range or names no sheet there is. */
-export function chartRange(wb: Workbook, own: Sheet, text: string): { data: Area; sheet: Sheet } | undefined {
-  const bang = text.lastIndexOf("!");
-  const data = parseArea(bang < 0 ? text : text.slice(bang + 1));
-  if (!data) return undefined;
-  if (bang < 0) return { data, sheet: own };
-  let name = text.slice(0, bang).trim();
-  if (name.startsWith("'") && name.endsWith("'")) name = name.slice(1, -1).replace(/''/g, "'");
-  const sheet = wb.sheets.find((x) => x.name.toLowerCase() === name.toLowerCase());
-  return sheet ? { data, sheet } : undefined;
-}
 
 function ChartDialog({ chart, ...p }: Props & { chart?: ChartDef }) {
   const a = area(p);
@@ -997,12 +995,12 @@ export function ChartLayer({ wb, sheet, scrollX, scrollY, offsetX, offsetY, sele
             }}
             onPointerMove={(e) => {
               if (!moving || moving.id !== c.id) return;
-              const dx = e.clientX - moving.dx;
-              const dy = e.clientY - moving.dy;
-              setLive(moving.resize ? { id: c.id, x: moving.start.x, y: moving.start.y, w: Math.max(200, moving.start.w + dx), h: Math.max(140, moving.start.h + dy) } : { id: c.id, x: Math.max(0, moving.start.x + dx), y: Math.max(0, moving.start.y + dy), w: moving.start.w, h: moving.start.h });
+              setLive({ id: c.id, ...dragBox(moving, e, 200, 140) });
             }}
-            onPointerUp={() => {
-              if (live && moving) wb.transact(moving.resize ? "Resize chart" : "Move chart", () => wb.setSheetProp(sheet, "charts", sheet.charts.map((x) => (x.id === live.id ? { ...x, ...live } : x))));
+            onPointerUp={(e) => {
+              // where the pointer let go (the last move may not have been drawn yet)
+              const end = moving && moving.id === c.id ? dragBox(moving, e, 200, 140) : null;
+              if (end && live) wb.transact(moving!.resize ? "Resize chart" : "Move chart", () => wb.setSheetProp(sheet, "charts", sheet.charts.map((x) => (x.id === c.id ? { ...x, ...end } : x))));
               setMoving(null);
               setLive(null);
             }}

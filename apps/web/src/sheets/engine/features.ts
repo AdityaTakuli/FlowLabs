@@ -1,6 +1,6 @@
 // Excel's data features on a sheet: AutoFilter, multi-level sort, data validation, conditional
 // formatting, Text to Columns, Remove Duplicates, Flash Fill, Tables, PivotTables and chart data.
-import { type Area, colName, key, MAX_COLS, MAX_ROWS } from "./address";
+import { type Area, colName, key, MAX_COLS, MAX_ROWS, parseArea } from "./address";
 import { criteria } from "./evaluate";
 import { formatValue } from "./format";
 import { parse, refText, shiftFormula, tokenize } from "./parser";
@@ -11,6 +11,18 @@ import type { AutoFilter, ChartDef, FilterSpec, PivotDef, Sheet, Style, TableDef
 export const uid = () => Math.random().toString(36).slice(2, 10);
 const inArea = (a: Area, r: number, c: number) => r >= a.r1 && r <= a.r2 && c >= a.c1 && c <= a.c2;
 const text = (wb: Workbook, sheet: Sheet, r: number, c: number) => wb.display(sheet, r, c).text;
+
+/** A range typed as "B2:C9", "Data!B2:C9" or "'My data'!B2:C9": its cells and its sheet. */
+export function rangeOnSheet(wb: Workbook, own: Sheet, text: string): { data: Area; sheet: Sheet } | undefined {
+  const bang = text.lastIndexOf("!");
+  const data = parseArea((bang < 0 ? text : text.slice(bang + 1)).replace(/\$/g, ""));
+  if (!data) return undefined;
+  if (bang < 0) return { data, sheet: own };
+  let name = text.slice(0, bang).trim();
+  if (name.startsWith("'") && name.endsWith("'")) name = name.slice(1, -1).replace(/''/g, "'");
+  const sheet = wb.sheets.find((x) => x.name.toLowerCase() === name.toLowerCase());
+  return sheet ? { data, sheet } : undefined;
+}
 
 /** The used rows of an area (whole columns stop at the data). */
 export function usedArea(wb: Workbook, sheet: Sheet, a: Area): Area {
@@ -78,32 +90,37 @@ function passes(spec: FilterSpec, value: Scalar, shown: string, all: number[]): 
   return true;
 }
 
+/** The rows under the filter's header that pass every column's filter, but `except`'s
+ * (a slicer dims the items no such row has). */
+export function rowsPassing(wb: Workbook, sheet: Sheet, except?: number): Set<number> {
+  const f = sheet.filter;
+  const out = new Set<number>();
+  if (!f) return out;
+  const columns = Object.entries(f.columns).filter(([c, spec]) => Number(c) !== except && (spec.values || spec.cond || spec.top));
+  const nums = new Map<number, number[]>();
+  for (const [c, spec] of columns) {
+    if (!spec.top) continue;
+    const col = Number(c);
+    const list: number[] = [];
+    for (let r = f.area.r1 + 1; r <= f.area.r2; r++) {
+      const v = wb.value(sheet, r, col);
+      if (typeof v === "number") list.push(v);
+    }
+    nums.set(col, list);
+  }
+  for (let r = f.area.r1 + 1; r <= f.area.r2; r++)
+    if (columns.every(([c, spec]) => passes(spec, wb.value(sheet, r, Number(c)), text(wb, sheet, r, Number(c)), nums.get(Number(c)) ?? [])))
+      out.add(r);
+  return out;
+}
+
 /** Hide the rows that fail the filter (and show the rest). */
 export function applyFilter(wb: Workbook, sheet: Sheet) {
   const f = sheet.filter;
   const hidden = new Set<number>();
   if (f) {
-    const columns = Object.entries(f.columns).filter(([, spec]) => spec.values || spec.cond || spec.top);
-    if (columns.length) {
-      const nums = new Map<number, number[]>();
-      for (const [c] of columns) {
-        const col = Number(c);
-        const list: number[] = [];
-        for (let r = f.area.r1 + 1; r <= f.area.r2; r++) {
-          const v = wb.value(sheet, r, col);
-          if (typeof v === "number") list.push(v);
-        }
-        nums.set(col, list);
-      }
-      for (let r = f.area.r1 + 1; r <= f.area.r2; r++)
-        for (const [c, spec] of columns) {
-          const col = Number(c);
-          if (!passes(spec, wb.value(sheet, r, col), text(wb, sheet, r, col), nums.get(col)!)) {
-            hidden.add(r);
-            break;
-          }
-        }
-    }
+    const pass = rowsPassing(wb, sheet);
+    for (let r = f.area.r1 + 1; r <= f.area.r2; r++) if (!pass.has(r)) hidden.add(r);
   }
   wb.setSheetProp(sheet, "filterHidden", hidden);
 }
@@ -870,7 +887,8 @@ export function buildPivot(wb: Workbook, sheet: Sheet, p: PivotDef): PivotDef {
   if (!src) throw new Error("The PivotTable's source sheet is gone.");
   const area = usedArea(wb, src, p.source.area);
   const fields = pivotFields(wb, p);
-  const filtersPass = (r: number) => p.filters.every((f) => !f.values || f.values.includes(text(wb, src, r, area.c1 + f.col)));
+  const keeps = [...p.filters, ...(p.sliced ?? [])];
+  const filtersPass = (r: number) => keeps.every((f) => !f.values || f.values.includes(text(wb, src, r, area.c1 + f.col)));
   const rowsData: number[] = [];
   for (let r = area.r1 + 1; r <= area.r2; r++) if (filtersPass(r)) rowsData.push(r);
   const keyOf = (r: number, cols: number[]) => cols.map((c) => text(wb, src, r, area.c1 + c));

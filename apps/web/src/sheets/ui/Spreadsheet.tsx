@@ -8,7 +8,7 @@ import { FUNCTIONS } from "../engine/functions";
 import { helpFor } from "../engine/help";
 import { parse, ParseError, refText, shiftFormula, tokenize } from "../engine/parser";
 import { formatValue } from "../engine/format";
-import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, type Sheet, type SheetJSON, type Workbook } from "../engine/workbook";
+import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, type Sheet, type SheetJSON, type SlicerDef, type Workbook } from "../engine/workbook";
 import { useApp } from "../../context";
 import { Icon } from "../../components/Icon";
 import { useAiTarget } from "../../components/AiPanel";
@@ -18,8 +18,10 @@ import { draw, fitHeight, fitWidth, readTheme, REF_COLORS, type Overlay, type Se
 import { FileMenu, Toolbar } from "./Toolbar";
 import { ContextMenu, Dialogs, type DialogState, type MenuState } from "./dialogs";
 import { ChartLayer, DataDialogs, FilterMenu, ListMenu, PivotPanel, type DataDialog } from "./data";
+import { SlicerLayer } from "./slicers";
+import { removeSlicer } from "../engine/slicers";
 import { applyBorders, lastFormat } from "./commands";
-import { checkValidation, flashFill, invalidCells, listItems, pivotAt, region, toggleFilter, validationAt } from "../engine/features";
+import { applyFilter, checkValidation, flashFill, invalidCells, listItems, pivotAt, region, toggleFilter, validationAt } from "../engine/features";
 import { parseInput, type PivotDef } from "../engine/workbook";
 import { filterButton } from "./render";
 import { csvSheet, parseCsv, readXlsx, writeCsv, writeXlsx } from "../engine/xlsx";
@@ -93,6 +95,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
   const [listMenu, setListMenu] = useState<{ items: string[]; x: number; y: number; row: number; col: number } | null>(null);
   const [panelClosed, setPanelClosed] = useState<string | null>(null);
   const [chartSelected, setChartSelected] = useState<string | null>(null);
+  const [slicerSelected, setSlicerSelected] = useState<string | null>(null);
   const [invalid, setInvalid] = useState<{ row: number; col: number }[] | null>(null);
   const [headless, setHeadless] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -618,6 +621,21 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
         // the file's sheets become new sheets here, with new uids: charts point at the new ones
         const uidOf = new Map<number, number>();
         const made: [SheetJSON, Sheet][] = [];
+        // a table named like one here is renamed, and formulas and slicers follow
+        const tableNames = new Set(wb.sheets.flatMap((x) => x.tables.map((t) => t.name.toLowerCase())));
+        const tableOf = new Map<string, string>();
+        for (const json of incoming.sheets)
+          for (const t of json.tables ?? []) {
+            let name = t.name;
+            for (let n = 2; tableNames.has(name.toLowerCase()); n++) name = `${t.name}_${n}`;
+            tableNames.add(name.toLowerCase());
+            if (name !== t.name) tableOf.set(t.name.toLowerCase(), name);
+          }
+        const renameTables = (f: string) => {
+          let out = f;
+          for (const [from, to] of tableOf) out = out.replace(new RegExp(`(^|[^A-Za-z0-9_.])${from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\[`, "gi"), (_m, pre: string) => `${pre}${to}[`);
+          return out;
+        };
         for (const json of incoming.sheets) {
           let name = json.name;
           let n = 2;
@@ -630,7 +648,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
           for (const [r, c, cell] of json.cells) {
             const st = cell.s ? incoming.styles[cell.s] : undefined;
             const s2 = st ? wb.styleId(st) : undefined;
-            if (cell.f !== undefined) wb.putCell(sheetMade, r, c, { v: null, f: cell.f, s: s2, note: cell.n });
+            if (cell.f !== undefined) wb.putCell(sheetMade, r, c, { v: null, f: tableOf.size ? renameTables(cell.f) : cell.f, s: s2, note: cell.n });
             else {
               const v = cell.v && typeof cell.v === "object" ? null : (cell.v ?? null);
               wb.putCell(sheetMade, r, c, { v, s: s2, note: cell.n });
@@ -641,10 +659,15 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
           wb.setSheetProp(sheetMade, "merges", json.merges ?? []);
           wb.setSheetProp(sheetMade, "freezeRows", json.freezeRows ?? 0);
           wb.setSheetProp(sheetMade, "freezeCols", json.freezeCols ?? 0);
-          if (json.filter) wb.setSheetProp(sheetMade, "filter", json.filter);
+          wb.setSheetProp(sheetMade, "hiddenRows", new Set(json.hiddenRows ?? []));
+          wb.setSheetProp(sheetMade, "hiddenCols", new Set(json.hiddenCols ?? []));
           wb.setSheetProp(sheetMade, "validations", json.validations ?? []);
           wb.setSheetProp(sheetMade, "conditionals", json.conditionals ?? []);
-          wb.setSheetProp(sheetMade, "tables", json.tables ?? []);
+          wb.setSheetProp(sheetMade, "tables", (json.tables ?? []).map((t) => ({ ...t, name: tableOf.get(t.name.toLowerCase()) ?? t.name })));
+          if (json.filter) {
+            wb.setSheetProp(sheetMade, "filter", json.filter);
+            applyFilter(wb, sheetMade);
+          }
         }
         for (const [json, sheetMade] of made) {
           const charts = (json.charts ?? []).flatMap((chart) => {
@@ -653,6 +676,15 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
             return to === undefined ? [] : [{ ...chart, sheet: to }];
           });
           if (charts.length) wb.setSheetProp(sheetMade, "charts", charts);
+          const sparklines = (json.sparklines ?? []).flatMap((g) => {
+            const items = g.items.flatMap((it) => (it.sheet === undefined ? [it] : uidOf.has(it.sheet) ? [{ ...it, sheet: uidOf.get(it.sheet)! }] : []));
+            return items.length ? [{ ...g, items }] : [];
+          });
+          if (sparklines.length) wb.setSheetProp(sheetMade, "sparklines", sparklines);
+          const slicers = (json.slicers ?? []).flatMap((x): SlicerDef[] =>
+            "table" in x.source ? [{ ...x, source: { table: tableOf.get(x.source.table.toLowerCase()) ?? x.source.table } }] : uidOf.has(x.source.sheet) ? [{ ...x, source: { ...x.source, sheet: uidOf.get(x.source.sheet)! } }] : [],
+          );
+          if (slicers.length) wb.setSheetProp(sheetMade, "slicers", slicers);
         }
         for (const n of incoming.names ?? []) {
           try {
@@ -810,6 +842,12 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
       e.preventDefault();
       wb.transact("Delete chart", () => wb.setSheetProp(sheet, "charts", sheet.charts.filter((c) => c.id !== chartSelected)));
       setChartSelected(null);
+      return;
+    }
+    if (slicerSelected && (k === "Delete" || k === "Backspace")) {
+      e.preventDefault();
+      run(() => removeSlicer(wb, sheet, slicerSelected));
+      setSlicerSelected(null);
       return;
     }
     if (k === "ArrowDown" && e.altKey) {
@@ -1235,6 +1273,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
       return;
     }
     setChartSelected(null);
+    setSlicerSelected(null);
     // a filter button in the header row
     if (sheet.filter && h.row === sheet.filter.area.r1 && h.col >= sheet.filter.area.c1 && h.col <= sheet.filter.area.c2) {
       const b = filterButton(cellRect(l, h.row, h.col, scroll.current.x, scroll.current.y));
@@ -1717,7 +1756,8 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
           const box = cellRect(layout, active.row, active.col, scroll.current.x, scroll.current.y);
           return <div className="sheet-note prompt" style={{ left: box.x + 8, top: box.y + box.h + 6 }}>{v.prompt}</div>;
         })()}
-        <ChartLayer wb={wb} sheet={sheet} scrollX={scroll.current.x} scrollY={scroll.current.y} offsetX={HEADER_W} offsetY={HEADER_H} selected={chartSelected} onSelect={(id) => { setChartSelected(id); focusGrid(); }} onEdit={(c) => setData({ kind: "chart", chart: c })} />
+        <ChartLayer wb={wb} sheet={sheet} scrollX={scroll.current.x} scrollY={scroll.current.y} offsetX={HEADER_W} offsetY={HEADER_H} selected={chartSelected} onSelect={(id) => { setChartSelected(id); setSlicerSelected(null); focusGrid(); }} onEdit={(c) => setData({ kind: "chart", chart: c })} />
+        <SlicerLayer wb={wb} sheet={sheet} scrollX={scroll.current.x} scrollY={scroll.current.y} offsetX={HEADER_W} offsetY={HEADER_H} selected={slicerSelected} onSelect={(id) => { setSlicerSelected(id); setChartSelected(null); focusGrid(); }} onEdit={(s) => setData({ kind: "slicer", slicer: s })} run={run} />
       </div>
       {(() => {
         const p = pivotAt(sheet, active.row, active.col);

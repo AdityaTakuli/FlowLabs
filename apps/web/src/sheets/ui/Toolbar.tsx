@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { key, MAX_COLS, MAX_ROWS } from "../engine/address";
 import type { PasteMode } from "../engine/fill";
 import { BUILTIN_FORMATS, changeDecimals } from "../engine/format";
+import { sparklineAt } from "../engine/sparklines";
 import type { Sheet, Style, Workbook } from "../engine/workbook";
 import { applyBorders, applyStyle, shiftSelection, toggleStyle, type BorderKind } from "./commands";
 import type { DialogState } from "./dialogs";
@@ -253,6 +254,11 @@ export function Toolbar({
               <button onClick={() => { onData({ kind: "table" }); close(); }}>Format as table… <kbd>Ctrl T</kbd></button>
               <button onClick={() => { onData({ kind: "pivot" }); close(); }}>PivotTable…</button>
               <button onClick={() => { onData({ kind: "chart" }); close(); }}>Chart… <kbd>Alt F1</kbd></button>
+              {(() => {
+                const at = sparklineAt(sheet, sel.active.row, sel.active.col);
+                return <button onClick={() => { onData({ kind: "sparklines", edit: at ? { group: at.group, row: sel.active.row, col: sel.active.col } : undefined }); close(); }}>{at ? "Edit sparklines…" : "Sparklines…"}</button>;
+              })()}
+              <button onClick={() => { onData({ kind: "slicer" }); close(); }}>Slicer…</button>
               <div className="sheet-pop-sep" />
               <button onClick={() => { onData({ kind: "split" }); close(); }}>Text to columns…</button>
               <button onClick={() => { onData({ kind: "dedupe" }); close(); }}>Remove duplicates…</button>

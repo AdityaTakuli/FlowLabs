@@ -5,9 +5,11 @@ import { XLSX_BUILTIN, isDateFormat } from "./format";
 import { plainName, shiftFormula, tokenize } from "./parser";
 import { CellError, parseNumber } from "./values";
 import { escapeXml, kid, kids, parseXml, textOf, unzip, zip, type XmlNode } from "./zip";
-import type { BorderEdge, CellJSON, Conditional, SheetJSON, Style, TableDef, Validation, Workbook, WorkbookJSON } from "./workbook";
+import type { AutoFilter, BorderEdge, CellJSON, Conditional, FilterSpec, SheetJSON, Style, TableDef, Validation, Workbook, WorkbookJSON } from "./workbook";
 import { uid } from "./features";
 import { readSheetCharts, writeSheetCharts } from "./xlsxCharts";
+import { readSparklines, sparklinesXml } from "./xlsxSparklines";
+import { planSlicers, readSheetSlicers, readSlicerCaches, REL, sheetSlicerExt, slicerAnchors, slicerPartXml, TYPE, workbookSlicerExt, NS as SLICER_NS } from "./xlsxSlicers";
 
 const PX_PER_CHAR = 7;
 const colPx = (chars: number) => Math.round(chars * PX_PER_CHAR + 5);
@@ -206,6 +208,28 @@ function sqref(text: string | undefined): Area[] {
   return (text ?? "").split(/\s+/).map((a) => parseArea(a)).filter((a): a is Area => a !== null);
 }
 
+/** An AutoFilter's lists of values (other kinds of filter are kept as the rows they hide). */
+function filterColumns(node: XmlNode | undefined, area: Area): Record<number, FilterSpec> {
+  const out: Record<number, FilterSpec> = {};
+  for (const fc of kids(node, "filterColumn")) {
+    const filters = kid(fc, "filters");
+    if (!filters) continue;
+    const values = kids(filters, "filter").map((f) => f.attrs.val ?? "");
+    if (filters.attrs.blank === "1" || filters.attrs.blank === "true") values.push("");
+    out[area.c1 + Number(fc.attrs.colId ?? 0)] = { values };
+  }
+  return out;
+}
+
+/** Rows a filter hides are saved as hidden rows: they are the filter's to show again. */
+function adoptFilterRows(json: SheetJSON) {
+  const f = json.filter;
+  if (!f || !Object.values(f.columns).some((spec) => spec.values) || !json.hiddenRows?.length) return;
+  const inside = (r: number) => r > f.area.r1 && r <= f.area.r2;
+  json.filterHidden = json.hiddenRows.filter(inside);
+  json.hiddenRows = json.hiddenRows.filter((r) => !inside(r));
+}
+
 const CF_OPS: Record<string, string> = { greaterThan: ">", lessThan: "<", greaterThanOrEqual: ">=", lessThanOrEqual: "<=", equal: "=", notEqual: "<>", between: "between", notBetween: "notBetween" };
 const DV_OPS: Record<string, Validation["op"]> = { between: "between", notBetween: "notBetween", equal: "=", notEqual: "<>", greaterThan: ">", lessThan: "<", greaterThanOrEqual: ">=", lessThanOrEqual: "<=" };
 
@@ -236,6 +260,9 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
   const sheetNodes = kids(kid(wbRoot, "sheets"), "sheet");
   const tables: TableDef[][] = [];
   const drawings: { json: SheetJSON; path: string }[] = [];
+  const extras: { json: SheetJSON; root: XmlNode }[] = [];
+  const slicerSheets: { json: SheetJSON; rels: Map<string, { target: string; type: string }>; drawing?: string }[] = [];
+  const tableInfo = new Map<string, { name: string; columns: string[] }>();
   for (const [index, node] of sheetNodes.entries()) {
     const rel = wbRels.get(node.attrs.id ?? "");
     const name = node.attrs.name ?? `Sheet${index + 1}`;
@@ -341,7 +368,7 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
     const filter = kid(root, "autoFilter");
     if (filter?.attrs.ref) {
       const area = parseArea(filter.attrs.ref);
-      if (area) json.filter = { area, columns: {} };
+      if (area) json.filter = { area, columns: filterColumns(filter, area) };
     }
     // data validation
     const validations: Validation[] = [];
@@ -419,10 +446,14 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
       const area = parseArea(tn.attrs.ref ?? "");
       if (!area) continue;
       const styleName = kid(tn, "tableStyleInfo")?.attrs.name ?? "TableStyleMedium2";
+      // the styles FlowLabs writes, then Excel's others by the accent colour they use
+      const named: Record<string, string> = { TableStyleMedium2: "blue", TableStyleMedium3: "orange", TableStyleMedium1: "grey", TableStyleLight1: "plain", TableStyleMedium7: "green", TableStyleMedium5: "purple" };
       const n = Number(/(\d+)$/.exec(styleName)?.[1] ?? 2);
-      const palette = ["blue", "orange", "grey", "plain", "blue", "green", "purple"];
-      tables[index]!.push({ name: tn.attrs.displayName ?? tn.attrs.name ?? `Table${index + 1}`, area, style: palette[(n - 1) % palette.length] ?? "blue", banded: kid(tn, "tableStyleInfo")?.attrs.showRowStripes !== "0", totals: Number(tn.attrs.totalsRowCount ?? 0) > 0, header: tn.attrs.headerRowCount !== "0" });
-      if (!json.filter && kid(tn, "autoFilter")) json.filter = { area, columns: {} };
+      const accents = ["grey", "blue", "orange", "grey", "orange", "blue", "green"];
+      const tableName = tn.attrs.displayName ?? tn.attrs.name ?? `Table${index + 1}`;
+      tables[index]!.push({ name: tableName, area, style: named[styleName] ?? (/^TableStyleLight/.test(styleName) && n <= 7 ? "plain" : accents[(n - 1) % accents.length]) ?? "blue", banded: kid(tn, "tableStyleInfo")?.attrs.showRowStripes !== "0", totals: Number(tn.attrs.totalsRowCount ?? 0) > 0, header: tn.attrs.headerRowCount !== "0" });
+      if (tn.attrs.id) tableInfo.set(tn.attrs.id, { name: tableName, columns: kids(kid(tn, "tableColumns"), "tableColumn").map((c) => c.attrs.name ?? "") });
+      if (!json.filter && kid(tn, "autoFilter")) json.filter = { area, columns: filterColumns(kid(tn, "autoFilter"), area) };
     }
     for (const r of sheetRels.values()) {
       if (!r.type.endsWith("/comments")) continue;
@@ -438,8 +469,11 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
       }
     }
     json.tables = tables[index];
+    adoptFilterRows(json);
     const drawing = sheetRels.get(kid(root, "drawing")?.attrs.id ?? "");
     if (drawing) drawings.push({ json, path: drawing.target });
+    if (kid(root, "extLst")) extras.push({ json, root });
+    if ([...sheetRels.values()].some((r) => r.type.endsWith("/slicer"))) slicerSheets.push({ json, rels: sheetRels, drawing: drawing?.target });
   }
   // charts last: their data may be on a sheet after theirs
   const uids = new Map(sheets.map((s) => [s.name.toLowerCase(), s.uid!]));
@@ -448,8 +482,19 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
     const charts = readSheetCharts(parts, path, json, uids);
     if (charts.length) json.charts = charts;
   }
+  for (const { json, root } of extras) {
+    const sparklines = readSparklines(root, json.name, uids, (n) => colorOf(n, theme));
+    if (sparklines.length) json.sparklines = sparklines;
+  }
+  if (slicerSheets.length) {
+    const caches = readSlicerCaches(parts, wbRels);
+    for (const { json, rels: sr, drawing } of slicerSheets) {
+      const slicers = readSheetSlicers(parts, sr, json, drawing, caches, tableInfo);
+      if (slicers.length) json.slicers = slicers;
+    }
+  }
   const names = kids(kid(wbRoot, "definedNames"), "definedName")
-    .filter((n) => !(n.attrs.name ?? "").startsWith("_xlnm.") && n.attrs.hidden !== "1")
+    .filter((n) => !(n.attrs.name ?? "").startsWith("_xlnm.") && n.attrs.hidden !== "1" && !(/^Slicer_/.test(n.attrs.name ?? "") && n.text.trim() === "#N/A"))
     .map((n) => ({ name: n.attrs.name!, formula: n.text.replace(/_xlfn\.|_xlpm\./g, ""), sheet: n.attrs.localSheetId !== undefined ? (sheets[Number(n.attrs.localSheetId)]?.name ?? null) : null }));
   return { format: "flowlabs-workbook", version: 1, sheets, styles, names };
 }
@@ -525,6 +570,19 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
   const chartFiles: [string, string][] = [];
   const drawingParts: string[] = [];
   const chartParts: string[] = [];
+  // tables are numbered in the order they are written, which slicer caches refer to
+  const tableIds = new Map<string, number>();
+  for (const s of wb.sheets) for (const t of s.tables) tableIds.set(t.name.toLowerCase(), tableIds.size + 1);
+  const slicerPlan = planSlicers(wb, tableIds);
+  const slicerFiles: [string, string][] = [];
+  const slicerParts: string[] = [];
+  /** An AutoFilter's lists of values, for Excel to keep (other kinds are written as the rows they hide). */
+  const filterXml = (f: AutoFilter, c1: number, c2: number) =>
+    Object.entries(f.columns)
+      .filter(([c, spec]) => spec.values && Number(c) >= c1 && Number(c) <= c2)
+      .sort(([a], [b]) => Number(a) - Number(b))
+      .map(([c, spec]) => `<filterColumn colId="${Number(c) - c1}"><filters${spec.values!.includes("") ? ' blank="1"' : ""}>${spec.values!.filter((v) => v !== "").map((v) => `<filter val="${escapeXml(v)}"/>`).join("")}</filters></filterColumn>`)
+      .join("");
   wb.sheets.forEach((sheet, index) => {
     const rows = new Map<number, string[]>();
     const sorted = [...sheet.cells.entries()].sort((a, b) => a[0] - b[0]);
@@ -587,7 +645,7 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
     const views = `<sheetViews><sheetView workbookViewId="0"${sheet.showGrid ? "" : ' showGridLines="0"'}${index === 0 ? ' tabSelected="1"' : ""}>${freeze}</sheetView></sheetViews>`;
     const merges = sheet.merges.length ? `<mergeCells count="${sheet.merges.length}">${sheet.merges.map((m) => `<mergeCell ref="${cellName(m.r1, m.c1)}:${cellName(m.r2, m.c2)}"/>`).join("")}</mergeCells>` : "";
     const tableHere = sheet.tables;
-    const filter = sheet.filter && !tableHere.some((t) => t.area.r1 === sheet.filter!.area.r1 && t.area.c1 === sheet.filter!.area.c1) ? `<autoFilter ref="${cellName(sheet.filter.area.r1, sheet.filter.area.c1)}:${cellName(sheet.filter.area.r2, sheet.filter.area.c2)}"/>` : "";
+    const filter = sheet.filter && !tableHere.some((t) => t.area.r1 === sheet.filter!.area.r1 && t.area.c1 === sheet.filter!.area.c1) ? `<autoFilter ref="${cellName(sheet.filter.area.r1, sheet.filter.area.c1)}:${cellName(sheet.filter.area.r2, sheet.filter.area.c2)}">${filterXml(sheet.filter, sheet.filter.area.c1, sheet.filter.area.c2)}</autoFilter>` : "";
     let priority = 1;
     const cfXml = sheet.conditionals.map((rule) => {
       const ref = `${cellName(rule.area.r1, rule.area.c1)}:${cellName(Math.min(rule.area.r2, 1_048_575), rule.area.c2)}`;
@@ -644,13 +702,26 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
       const columns = [];
       for (let c = t.area.c1; c <= t.area.c2; c++) columns.push(`<tableColumn id="${c - t.area.c1 + 1}" name="${escapeXml(wb.display(sheet, t.area.r1, c).text || `Column${c - t.area.c1 + 1}`)}"/>`);
       const ref = `${cellName(t.area.r1, t.area.c1)}:${cellName(t.area.r2, t.area.c2)}`;
+      // a table's filter covers its header and rows, not its totals row
+      const filterRef = `${cellName(t.area.r1, t.area.c1)}:${cellName(t.area.r2 - (t.totals ? 1 : 0), t.area.c2)}`;
+      const ownFilter = sheet.filter && sheet.filter.area.r1 === t.area.r1 && sheet.filter.area.c1 === t.area.c1 ? filterXml(sheet.filter, t.area.c1, t.area.c2) : "";
       const styleName = { blue: "TableStyleMedium2", orange: "TableStyleMedium3", grey: "TableStyleMedium1", plain: "TableStyleLight1", green: "TableStyleMedium7", purple: "TableStyleMedium5" }[t.style] ?? "TableStyleMedium2";
-      tableFiles.push([`xl/tables/table${tableCount}.xml`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="${tableCount}" name="${escapeXml(t.name)}" displayName="${escapeXml(t.name)}" ref="${ref}"${t.totals ? ' totalsRowCount="1"' : ""}><autoFilter ref="${ref}"/><tableColumns count="${columns.length}">${columns.join("")}</tableColumns><tableStyleInfo name="${styleName}" showFirstColumn="0" showLastColumn="0" showRowStripes="${t.banded ? 1 : 0}" showColumnStripes="0"/></table>`]);
+      tableFiles.push([`xl/tables/table${tableCount}.xml`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="${tableCount}" name="${escapeXml(t.name)}" displayName="${escapeXml(t.name)}" ref="${ref}"${t.totals ? ' totalsRowCount="1"' : ""}><autoFilter ref="${filterRef}">${ownFilter}</autoFilter><tableColumns count="${columns.length}">${columns.join("")}</tableColumns><tableStyleInfo name="${styleName}" showFirstColumn="0" showLastColumn="0" showRowStripes="${t.banded ? 1 : 0}" showColumnStripes="0"/></table>`]);
       relEntries.push(`<Relationship Id="rIdT${tableCount}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table${tableCount}.xml"/>`);
       return `<tablePart r:id="rIdT${tableCount}"/>`;
     });
     const parts = tableParts.length ? `<tableParts count="${tableParts.length}">${tableParts.join("")}</tableParts>` : "";
-    const drawn = sheet.charts.length ? writeSheetCharts(wb, sheet, drawingParts.length + 1, chartParts.length + 1) : null;
+    const planned = slicerPlan.bySheet.get(sheet.uid) ?? [];
+    let slicerExt = "";
+    if (planned.length) {
+      const path = `xl/slicers/slicer${slicerParts.length + 1}.xml`;
+      slicerParts.push(path);
+      slicerFiles.push([path, slicerPartXml(planned)]);
+      relEntries.push(`<Relationship Id="rIdS1" Type="${REL.slicer}" Target="../slicers/slicer${slicerParts.length}.xml"/>`);
+      slicerExt = sheetSlicerExt("rIdS1");
+    }
+    const more = planned.length ? slicerAnchors(sheet, planned, 1000) : [];
+    const drawn = sheet.charts.length || more.length ? writeSheetCharts(wb, sheet, drawingParts.length + 1, chartParts.length + 1, more) : null;
     let drawingXml = "";
     if (drawn) {
       chartFiles.push(...drawn.files);
@@ -661,7 +732,10 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
     }
     sheetFiles.push([
       `xl/worksheets/sheet${index + 1}.xml`,
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="${dimension}"/>${views}<sheetFormatPr defaultRowHeight="18" defaultColWidth="${colChars(96).toFixed(2)}"/>${colXml}<sheetData>${rowXml.join("")}</sheetData>${filter}${merges}${cfXml}${dvXml}${drawingXml}${parts}</worksheet>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="${dimension}"/>${views}<sheetFormatPr defaultRowHeight="18" defaultColWidth="${colChars(96).toFixed(2)}"/>${colXml}<sheetData>${rowXml.join("")}</sheetData>${filter}${merges}${cfXml}${dvXml}${drawingXml}${parts}${(() => {
+        const ext = sparklinesXml(wb, sheet) + slicerExt;
+        return ext ? `<extLst>${ext}</extLst>` : "";
+      })()}</worksheet>`,
     ]);
     if (relEntries.length) sheetRels.push([`xl/worksheets/_rels/sheet${index + 1}.xml.rels`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relEntries.join("")}</Relationships>`]);
   });
@@ -670,12 +744,16 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
     const local = n.sheet === null ? "" : ` localSheetId="${wb.sheets.findIndex((s) => s.uid === n.sheet)}"`;
     return `<definedName name="${escapeXml(n.name)}"${local}>${escapeXml(forFile(n.formula))}</definedName>`;
   });
-  const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets>${wb.sheets.map((s, i) => `<sheet name="${escapeXml(s.name)}" sheetId="${i + 1}"${s.hidden ? ' state="hidden"' : ""} r:id="rId${i + 1}"/>`).join("")}</sheets>${names.length ? `<definedNames>${names.join("")}</definedNames>` : ""}<calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>`;
+  // each slicer cache has a name, as Excel writes them
+  for (const c of slicerPlan.caches) names.push(`<definedName name="${escapeXml(c.name)}">#N/A</definedName>`);
+  const cacheRels = slicerPlan.caches.map((_, i) => `rIdC${i + 1}`);
+  const slicerCacheFiles: [string, string][] = slicerPlan.caches.map((c, i) => [`xl/slicerCaches/slicerCache${i + 1}.xml`, c.xml]);
+  const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"${cacheRels.length ? ` xmlns:mc="${SLICER_NS.mc}" mc:Ignorable="x15" xmlns:x15="${SLICER_NS.x15}"` : ""}><bookViews><workbookView/></bookViews><sheets>${wb.sheets.map((s, i) => `<sheet name="${escapeXml(s.name)}" sheetId="${i + 1}"${s.hidden ? ' state="hidden"' : ""} r:id="rId${i + 1}"/>`).join("")}</sheets>${names.length ? `<definedNames>${names.join("")}</definedNames>` : ""}<calcPr calcId="191029" fullCalcOnLoad="1"/>${cacheRels.length ? `<extLst>${workbookSlicerExt(cacheRels)}</extLst>` : ""}</workbook>`;
   const n = wb.sheets.length;
-  const workbookRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${wb.sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rId${n + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId${n + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`;
+  const workbookRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${wb.sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rId${n + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId${n + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>${cacheRels.map((id, i) => `<Relationship Id="${id}" Type="${REL.slicerCache}" Target="slicerCaches/slicerCache${i + 1}.xml"/>`).join("")}</Relationships>`;
   const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${numFmts.length ? `<numFmts count="${numFmts.length}">${numFmts.join("")}</numFmts>` : ""}<fonts count="${fonts.length}">${fonts.join("")}</fonts><fills count="${fills.length}">${fills.join("")}</fills><borders count="${borders.length}">${borders.join("")}</borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${xfs.length}">${xfs.join("")}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>${dxfs.length ? `<dxfs count="${dxfs.length}">${dxfs.join("")}</dxfs>` : '<dxfs count="0"/>'}</styleSheet>`;
   const sharedXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${strings.length}" uniqueCount="${strings.length}">${strings.map((s) => `<si><t${/^\s|\s$|\n/.test(s) ? ' xml:space="preserve"' : ""}>${escapeXml(s)}</t></si>`).join("")}</sst>`;
-  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${wb.sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}${tableFiles.map(([p]) => `<Override PartName="/${p}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`).join("")}${drawingParts.map((p) => `<Override PartName="/${p}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`).join("")}${chartParts.map((p) => `<Override PartName="/${p}" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`).join("")}<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>`;
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${wb.sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}${tableFiles.map(([p]) => `<Override PartName="/${p}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`).join("")}${drawingParts.map((p) => `<Override PartName="/${p}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`).join("")}${chartParts.map((p) => `<Override PartName="/${p}" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`).join("")}${slicerParts.map((p) => `<Override PartName="/${p}" ContentType="${TYPE.slicer}"/>`).join("")}${slicerCacheFiles.map(([p]) => `<Override PartName="/${p}" ContentType="${TYPE.slicerCache}"/>`).join("")}<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>`;
   const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>`;
   const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
   const core = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:creator>FlowLabs</dc:creator><dcterms:created xsi:type="dcterms:W3CDTF">${now}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">${now}</dcterms:modified></cp:coreProperties>`;
@@ -693,6 +771,8 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
     ...sheetRels,
     ...tableFiles,
     ...chartFiles,
+    ...slicerFiles,
+    ...slicerCacheFiles,
   ]);
 }
 

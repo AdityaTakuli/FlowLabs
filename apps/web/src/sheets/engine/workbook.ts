@@ -88,6 +88,8 @@ export interface Sheet {
   conditionals: Conditional[];
   charts: ChartDef[];
   pivots: PivotDef[];
+  sparklines: SparklineGroup[];
+  slicers: SlicerDef[];
 }
 
 export interface FilterSpec {
@@ -157,6 +159,72 @@ export interface ChartDef {
   /** Whether its first column holds the labels (a scatter's X); worked out when unset. */
   labels?: boolean;
 }
+/** One sparkline: the cell it is drawn in and the cells it draws (one row or one column). */
+export interface Sparkline {
+  row: number;
+  col: number;
+  data: Area;
+  /** uid of the sheet the data is on, when it is not the sparkline's own. */
+  sheet?: number;
+}
+/** Sparklines that share a look, as Excel groups them (Insert → Sparklines makes one group). */
+export interface SparklineGroup {
+  id: string;
+  kind: "line" | "column" | "winloss";
+  items: Sparkline[];
+  color: string;
+  negativeColor?: string;
+  markerColor?: string;
+  highColor?: string;
+  lowColor?: string;
+  firstColor?: string;
+  lastColor?: string;
+  axisColor?: string;
+  /** Points to mark (line) or colour (column, win/loss). */
+  markers?: boolean;
+  high?: boolean;
+  low?: boolean;
+  first?: boolean;
+  last?: boolean;
+  negative?: boolean;
+  /** A horizontal axis at zero. */
+  axis?: boolean;
+  /** Empty cells: a gap (the default), zero, or the line joined across them. */
+  empty?: "gap" | "zero" | "span";
+  /** The vertical scale: each sparkline its own (undefined), the same for the group, or a number. */
+  min?: "group" | number;
+  max?: "group" | number;
+  /** Line width in points (Excel's default is 0.75). */
+  weight?: number;
+  /** Show data in hidden rows and columns. */
+  hidden?: boolean;
+  /** Draw right to left. */
+  rtl?: boolean;
+}
+/** A slicer: buttons that filter a table or PivotTable by one column's values. */
+export interface SlicerDef {
+  id: string;
+  /** A table (by name), or a PivotTable (by id, on the sheet with that uid). */
+  source: { table: string } | { pivot: string; sheet: number };
+  /** The column's header, and its place in the table (or the PivotTable's source), for when the header changes. */
+  column: string;
+  index: number;
+  caption: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Buttons side by side (1 by default). */
+  columns?: number;
+  sort?: "asc" | "desc";
+  /** Leave out the items no row has once the other filters apply (Excel shows them dimmed). */
+  hideEmpty?: boolean;
+  /** Clicks add to the selection instead of replacing it. */
+  multi?: boolean;
+  /** Its name in Excel files. */
+  name?: string;
+}
+
 export interface PivotDef {
   id: string;
   source: { sheet: number; area: Area };
@@ -166,6 +234,8 @@ export interface PivotDef {
   cols: number[];
   values: { col: number; fn: "sum" | "count" | "average" | "max" | "min" | "distinct"; format?: string }[];
   filters: { col: number; values: string[] | null }[];
+  /** What its slicers keep (by source column), apart from its own filters. */
+  sliced?: { col: number; values: string[] | null }[];
   totals: boolean;
   /** The cells the pivot last wrote (cleared when it is rebuilt). */
   output?: Area;
@@ -193,7 +263,7 @@ function newSheet(uid: number, name: string): Sheet {
   return {
     uid, name, cells: new Map(), colWidths: new Map(), rowHeights: new Map(), hiddenRows: new Set(), hiddenCols: new Set(), freezeRows: 0, freezeCols: 0,
     merges: [], showGrid: true, spills: new Map(), spillOf: new Map(), blocked: new Map(), rows: 0, cols: 0, boundsStale: false,
-    filterHidden: new Set(), tables: [], validations: [], conditionals: [], charts: [], pivots: [],
+    filterHidden: new Set(), tables: [], validations: [], conditionals: [], charts: [], pivots: [], sparklines: [], slicers: [],
   };
 }
 
@@ -753,6 +823,27 @@ export class Workbook {
           const area = shiftArea(ch.data, rows, at, count);
           return area ? [{ ...ch, data: area }] : [];
         });
+      // sparklines follow their cells, and their data (which may be on another sheet)
+      for (const other of this.sheets) {
+        if (!other.sparklines.length) continue;
+        const own = other === sheet;
+        const moved = other.sparklines.flatMap((g) => {
+          const items = g.items.flatMap((it) => {
+            let { row, col } = it;
+            if (own) {
+              const at2 = shiftArea({ r1: row, c1: col, r2: row, c2: col }, rows, at, count);
+              if (!at2) return [];
+              row = at2.r1;
+              col = at2.c1;
+            }
+            if ((it.sheet ?? other.uid) !== sheet.uid) return [{ ...it, row, col }];
+            const data = shiftArea(it.data, rows, at, count);
+            return data ? [{ ...it, row, col, data }] : [];
+          });
+          return items.length ? [{ ...g, items }] : [];
+        });
+        other.sparklines = moved;
+      }
       sheet.pivots = sheet.pivots.flatMap((p) => {
         const r = rows ? moveIndex(p.row) : p.row;
         const c = rows ? p.col : moveIndex(p.col);
@@ -1308,6 +1399,7 @@ export class Workbook {
       uid: sheet.uid, name: sheet.name, cells, colWidths: [...sheet.colWidths], rowHeights: [...sheet.rowHeights], hiddenRows: [...sheet.hiddenRows], hiddenCols: [...sheet.hiddenCols],
       freezeRows: sheet.freezeRows, freezeCols: sheet.freezeCols, merges: sheet.merges, tabColor: sheet.tabColor, hidden: sheet.hidden, showGrid: sheet.showGrid,
       filter: sheet.filter, filterHidden: [...sheet.filterHidden], tables: sheet.tables, validations: sheet.validations, conditionals: sheet.conditionals, charts: sheet.charts, pivots: sheet.pivots,
+      sparklines: sheet.sparklines.length ? sheet.sparklines : undefined, slicers: sheet.slicers.length ? sheet.slicers : undefined,
     };
   }
 
@@ -1339,6 +1431,8 @@ export class Workbook {
     sheet.conditionals = data.conditionals ?? [];
     sheet.charts = data.charts ?? [];
     sheet.pivots = data.pivots ?? [];
+    sheet.sparklines = data.sparklines ?? [];
+    sheet.slicers = data.slicers ?? [];
     sheet.boundsStale = true;
     return sheet;
   }
@@ -1448,6 +1542,8 @@ export interface SheetJSON {
   conditionals?: Conditional[];
   charts?: ChartDef[];
   pivots?: PivotDef[];
+  sparklines?: SparklineGroup[];
+  slicers?: SlicerDef[];
 }
 export interface WorkbookJSON {
   format: "flowlabs-workbook";

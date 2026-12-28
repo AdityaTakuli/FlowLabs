@@ -3,11 +3,13 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { key } from "./address";
-import { applyFilter, chartData, chartSource, createTable, toggleFilter, uid } from "./features";
+import { applyFilter, buildPivot, chartData, chartSource, createTable, toggleFilter, uid } from "./features";
+import { insertSlicers, selectSlicer, slicerItems } from "./slicers";
+import { insertSparklines, makeSparklines } from "./sparklines";
 import { csvWorkbook, parseCsv, readXlsx, writeCsv, writeXlsx } from "./xlsx";
 import { parseChartRef } from "./xlsxCharts";
 import { unzip } from "./zip";
-import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, Workbook, type ChartDef, type Sheet } from "./workbook";
+import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, Workbook, type ChartDef, type PivotDef, type Sheet, type SparklineGroup } from "./workbook";
 
 const fixture = (name: string) => new Uint8Array(readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))));
 
@@ -224,5 +226,156 @@ describe("charts in .xlsx", () => {
     expect(sales.charts[0]!.data).toEqual({ r1: 2, c1: 0, r2: 8, c2: 2 });
     wb.shift(summary, "rows", 0, 5);
     expect(summary.charts[0]!.data).toEqual({ r1: 2, c1: 0, r2: 8, c2: 1 });
+  });
+});
+
+/** Whether every element in some XML is closed, in order (well-formed, as far as tags go). */
+function nested(xml: string): boolean {
+  const open: string[] = [];
+  for (const m of xml.replace(/<\?[^>]*\?>/g, "").matchAll(/<(\/?)([^\s/>]+)[^>]*?(\/?)>/g)) {
+    if (m[3]) continue;
+    if (!m[1]) open.push(m[2]!);
+    else if (open.pop() !== m[2]) return false;
+  }
+  return open.length === 0;
+}
+
+const strip = <T extends { id: string }>(list: T[] | undefined) => (list ?? []).map(({ id: _id, ...rest }) => rest);
+const text = (files: Map<string, Uint8Array>, path: string) => new TextDecoder().decode(files.get(path));
+
+describe("sparklines in .xlsx", () => {
+  it("reads the sparklines XlsxWriter writes (as Excel writes them)", async () => {
+    const wb = Workbook.fromJSON(await readXlsx(fixture("sparklines.xlsx")));
+    const [sales, summary] = wb.sheets as [Sheet, Sheet];
+    const byRow = new Map(sales.sparklines.map((g) => [g.items[0]!.row, g]));
+    expect(byRow.get(1)).toMatchObject({ kind: "line", markers: true, high: true, low: true, color: "#254061", highColor: "#4f81bd", items: [{ row: 1, col: 7, data: { r1: 1, r2: 1, c1: 1, c2: 6 } }] });
+    expect(byRow.get(2)).toMatchObject({ kind: "column", first: true, last: true, color: "#c00000" });
+    expect(byRow.get(3)).toMatchObject({ kind: "winloss", negative: true, axis: true });
+    expect(byRow.get(4)).toMatchObject({ kind: "line", empty: "span", min: 0, max: "group", weight: 2.25 });
+    expect(byRow.get(1)!.empty).toBeUndefined(); // "gap"
+    // one group of three on the Summary sheet, drawing the Sales sheet's rows
+    expect(summary.sparklines.length).toBe(1);
+    expect(summary.sparklines[0]!.items.map((it) => [it.row, it.col, it.data.r1, it.sheet])).toEqual([[1, 1, 1, sales.uid], [2, 1, 2, sales.uid], [3, 1, 3, sales.uid]]);
+    expect(summary.sparklines[0]!.color).toBe("#e46c0a");
+  });
+
+  it("writes them back the same, with their data on other sheets", async () => {
+    const wb = Workbook.fromJSON(await readXlsx(fixture("sparklines.xlsx")));
+    wb.renameSheet(wb.sheets[0]!, "Q1 & Q2");
+    const bytes = await writeXlsx(wb);
+    const back = Workbook.fromJSON(await readXlsx(bytes));
+    expect(back.sheets.map((s) => strip(s.sparklines))).toEqual(wb.sheets.map((s) => strip(s.sparklines)));
+    const xml = text(await unzip(bytes), "xl/worksheets/sheet2.xml");
+    expect(xml).toContain('<ext xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}">');
+    expect(xml).toContain("<xm:f>'Q1 &amp; Q2'!B2:G2</xm:f><xm:sqref>B2</xm:sqref>");
+    expect(xml.indexOf("<extLst>")).toBeGreaterThan(xml.indexOf("</sheetData>"));
+    const sales = text(await unzip(bytes), "xl/worksheets/sheet1.xml");
+    expect(sales).toContain('type="stacked"');
+    expect(sales).toContain('manualMin="0" minAxisType="custom"');
+    expect(sales).toContain('maxAxisType="group"');
+  });
+
+  it("writes the ones made in FlowLabs", async () => {
+    const wb = new Workbook();
+    const sheet = wb.sheets[0]!;
+    wb.transact("set", () => [[1, 5, 3], [4, -2, 6]].forEach((r, i) => r.forEach((v, j) => wb.setInput(sheet, i, j, String(v)))));
+    const g = makeSparklines("column", sheet, { r1: 0, r2: 1, c1: 0, c2: 2 }, sheet, { r1: 0, r2: 1, c1: 3, c2: 3 });
+    const made: SparklineGroup = { ...g, negative: true, axis: true, high: true, highColor: "#00aa00" };
+    insertSparklines(wb, sheet, made);
+    const back = Workbook.fromJSON(await readXlsx(await writeXlsx(wb)));
+    // an axis with no colour is written as Excel's default, black
+    expect(strip(back.sheets[0]!.sparklines)).toEqual(strip([{ ...made, axisColor: "#000000" }]));
+  });
+});
+
+describe("slicers in .xlsx", () => {
+  it("reads the table slicers excelize writes", async () => {
+    const json = await readXlsx(fixture("slicers.xlsx"));
+    const wb = Workbook.fromJSON(json);
+    const sheet = wb.sheets[0]!;
+    expect(sheet.slicers.map((s) => [s.source, s.column, s.index, s.caption, s.sort, s.x, s.y])).toEqual([
+      [{ table: "Sales" }, "Region", 0, "Region", undefined, 4 * DEFAULT_COL_WIDTH, 0],
+      [{ table: "Sales" }, "Product", 1, "Pick a product", "desc", 4 * DEFAULT_COL_WIDTH, 14 * DEFAULT_ROW_HEIGHT],
+    ]);
+    // the cache's defined names are Excel's bookkeeping, not names for formulas
+    expect(json.names).toEqual([]);
+    const items = slicerItems(wb, sheet.slicers[0]!);
+    expect(typeof items !== "string" && items.items.map((x) => x.label)).toEqual(["East", "North", "West"]);
+    // TableStyleMedium2 is Excel's default blue, and a blue table comes back blue
+    expect(sheet.tables[0]!.style).toBe("blue");
+    for (const style of ["blue", "orange", "grey", "plain", "green", "purple"]) {
+      const t = new Workbook();
+      t.transact("set", () => t.setInput(t.sheets[0]!, 0, 0, "A"));
+      t.transact("style", () => t.setSheetProp(t.sheets[0]!, "tables", [{ name: "T", area: { r1: 0, c1: 0, r2: 1, c2: 0 }, style, banded: true, totals: false, header: true }]));
+      expect((await readXlsx(await writeXlsx(t))).sheets[0]!.tables![0]!.style).toBe(style);
+    }
+  });
+
+  it("writes slicers that read back with their selection", async () => {
+    const wb = new Workbook();
+    const sheet = wb.sheets[0]!;
+    const rows = [["Region", "Product", "Units"], ["East", "Tea", 10], ["West", "Coffee", 4], ["East", "Coffee", 7], ["North", "Tea", 3]];
+    wb.transact("set", () => rows.forEach((r, i) => r.forEach((v, j) => wb.setInput(sheet, i, j, String(v)))));
+    const table = createTable(wb, sheet, { r1: 0, c1: 0, r2: 4, c2: 2 }, true);
+    const [region, product] = insertSlicers(wb, sheet, { table: table.name }, ["Region", "Product", "Units"], [0, 1], { x: 320, y: 10 });
+    wb.transact("look", () => wb.setSheetProp(sheet, "slicers", sheet.slicers.map((s) => (s.id === product!.id ? { ...s, sort: "desc" as const, columns: 2, caption: "What & which" } : s))));
+    selectSlicer(wb, region!, ["East", "North"]);
+    // a PivotTable's slicer is not kept: FlowLabs does not keep PivotTables in .xlsx
+    const p: PivotDef = { id: uid(), source: { sheet: sheet.uid, area: { r1: 0, c1: 0, r2: 4, c2: 2 } }, row: 0, col: 10, rows: [0], cols: [], values: [{ col: 2, fn: "sum" }], filters: [], totals: true };
+    buildPivot(wb, sheet, p);
+    insertSlicers(wb, sheet, { pivot: p.id, sheet: sheet.uid }, ["Region"], [0], { x: 0, y: 400 });
+    const bytes = await writeXlsx(wb);
+    const back = Workbook.fromJSON(await readXlsx(bytes));
+    const got = back.sheets[0]!;
+    expect(got.slicers.map((s) => [s.caption, s.column, s.index, s.sort, s.columns])).toEqual([["Region", "Region", 0, undefined, undefined], ["What & which", "Product", 1, "desc", 2]]);
+    for (const [i, s] of got.slicers.entries()) {
+      const was = sheet.slicers[i]!;
+      expect(Math.abs(s.x - was.x) + Math.abs(s.y - was.y) + Math.abs(s.w - was.w) + Math.abs(s.h - was.h)).toBeLessThan(4);
+    }
+    expect(got.filter!.columns[0]).toEqual({ values: ["East", "North"] });
+    expect([...got.filterHidden]).toEqual([2]);
+    expect(got.hiddenRows.size).toBe(0);
+    const items = slicerItems(back, got.slicers[0]!);
+    expect(typeof items !== "string" && items.items.map((x) => `${x.label}${x.selected ? "*" : ""}`)).toEqual(["East*", "North*", "West"]);
+
+    const files = await unzip(bytes);
+    expect([...files.keys()].filter((f) => /slicer/i.test(f)).sort()).toEqual(["xl/slicerCaches/slicerCache1.xml", "xl/slicerCaches/slicerCache2.xml", "xl/slicers/slicer1.xml"]);
+    const types = text(files, "[Content_Types].xml");
+    expect(types).toContain('<Override PartName="/xl/slicers/slicer1.xml" ContentType="application/vnd.ms-excel.slicer+xml"/>');
+    expect(types).toContain('<Override PartName="/xl/slicerCaches/slicerCache2.xml" ContentType="application/vnd.ms-excel.slicerCache+xml"/>');
+    const book = text(files, "xl/workbook.xml");
+    expect(book).toContain('<definedName name="Slicer_Region">#N/A</definedName>');
+    expect(book).toContain('<ext xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main" uri="{46BE6895-7355-4a93-B00E-2C351335B9C9}"><x15:slicerCaches xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:slicerCache r:id="rIdC1"/><x14:slicerCache r:id="rIdC2"/></x15:slicerCaches></ext>');
+    expect(text(files, "xl/_rels/workbook.xml.rels")).toContain('Type="http://schemas.microsoft.com/office/2007/relationships/slicerCache" Target="slicerCaches/slicerCache1.xml"');
+    expect(text(files, "xl/slicerCaches/slicerCache2.xml")).toContain('<x15:tableSlicerCache tableId="1" column="2" sortOrder="descending"/>');
+    expect(text(files, "xl/slicers/slicer1.xml")).toContain('caption="What &amp; which" columnCount="2"');
+    const sheetXml = text(files, "xl/worksheets/sheet1.xml");
+    expect(sheetXml).toContain('<x14:slicerList xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:slicer r:id="rIdS1"/></x14:slicerList>');
+    expect(text(files, "xl/worksheets/_rels/sheet1.xml.rels")).toContain('Type="http://schemas.microsoft.com/office/2007/relationships/slicer" Target="../slicers/slicer1.xml"');
+    const drawing = text(files, "xl/drawings/drawing1.xml");
+    expect(drawing.match(/<sle:slicer /g)?.length).toBe(2);
+    expect(drawing).toContain('<mc:Choice xmlns:sle15="http://schemas.microsoft.com/office/drawing/2012/slicer" Requires="sle15">');
+    expect(text(files, "xl/tables/table1.xml")).toContain('<autoFilter ref="A1:C5"><filterColumn colId="0"><filters><filter val="East"/><filter val="North"/></filters></filterColumn></autoFilter>');
+    // every part is well-formed XML
+    for (const [name, data] of files) if (/\.(xml|rels)$/.test(name)) expect(nested(new TextDecoder().decode(data)), name).toBe(true);
+  });
+
+  it("keeps a filter's values, and a totals row out of the table's filter", async () => {
+    const wb = new Workbook();
+    const sheet = wb.sheets[0]!;
+    const rows = [["Name", "Kind"], ["a", "x"], ["b", ""], ["c", "y"]];
+    wb.transact("set", () => rows.forEach((r, i) => r.forEach((v, j) => v !== "" && wb.setInput(sheet, i, j, String(v)))));
+    toggleFilter(wb, sheet, { r1: 0, c1: 0, r2: 3, c2: 1 });
+    wb.transact("f", () => wb.setSheetProp(sheet, "filter", { ...sheet.filter!, columns: { 1: { values: ["x", ""] } } }));
+    applyFilter(wb, sheet);
+    const back = Workbook.fromJSON(await readXlsx(await writeXlsx(wb))).sheets[0]!;
+    expect(back.filter!.columns[1]).toEqual({ values: ["x", ""] });
+    expect([...back.filterHidden]).toEqual([3]);
+    const t = new Workbook();
+    const s2 = t.sheets[0]!;
+    t.transact("set", () => rows.forEach((r, i) => r.forEach((v, j) => t.setInput(s2, i, j, String(v || "z")))));
+    const table = createTable(t, s2, { r1: 0, c1: 0, r2: 3, c2: 1 }, true);
+    t.transact("totals", () => t.setSheetProp(s2, "tables", [{ ...table, totals: true }]));
+    expect(text(await unzip(await writeXlsx(t)), "xl/tables/table1.xml")).toContain('<autoFilter ref="A1:B3">');
   });
 });

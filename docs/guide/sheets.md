@@ -116,6 +116,21 @@ From the **Data** menu:
   `Data!A1:C13` (or `'Sales 2025'!A1:C13`) as its range. FlowLabs works out whether the first row
   holds the series' names and the first column the labels (a scatter's X values); the two boxes in
   the chart's window change that when it guesses wrong.
+- **Sparklines**: small charts inside cells, one for each row of numbers (or each column). Select
+  the numbers and choose **Data → Sparklines…**: FlowLabs suggests the column beside them. Lines,
+  columns, or win/loss (up for a gain, down for a loss). Mark the high, low, first, last or
+  negative points, show an axis at zero, give every sparkline the same scale (or set its lowest
+  and highest values), and choose what empty cells do: leave a gap, count as zero, or join the
+  line. Click a sparkline's cell and choose **Data → Edit sparklines…** to change or clear them.
+  The data can be on another sheet, and hidden rows are left out unless you ask for them.
+- **Slicers**: buttons that filter a table or a PivotTable by one column's values. Click a cell in
+  the table (or PivotTable), choose **Data → Slicer…** and tick the columns. Click a button to
+  show only that value; **Ctrl**+click, or turn on **Multi-Select** (the tick at the top), to pick
+  more; **Clear filter** (the ×) shows everything again. Values that no row has with the other
+  filters show dimmed, at the end. A table's slicer is its filter: the filter button in its header
+  shows the same choice. Drag a slicer to move it, drag its corner to resize, double-click its
+  header for settings (its header text, buttons side by side, order, hiding values with no data),
+  and press **Delete** to remove it, which clears its filter too.
 - **Text to columns** splits a column by commas, tabs, spaces or any character, or by fixed widths.
 - **Remove duplicates** keeps the first of rows that repeat in the columns you choose.
 - **Flash fill** (**Ctrl+E**): type one or two examples next to the data (such as `Lee, Ann` beside
@@ -142,10 +157,11 @@ the values themselves with data bars, colour scales and icon sets. **Manage rule
 
 **File → Download as Excel** saves an `.xlsx` that Excel, Google Sheets, Numbers and LibreOffice
 open: values, formulas, number formats, fonts, fills, borders, alignment, merged cells, column
-widths, row heights, frozen panes, filters, tables, data validation, conditional formatting, names
-and charts. Charts in the file keep their place, data and title, and carry their numbers too, so
-programs that do not recalculate show them. **Download this sheet as .csv** saves the values as
-they show.
+widths, row heights, frozen panes, filters (with the values they keep), tables, data validation,
+conditional formatting, names, charts, sparklines and table slicers. Charts in the file keep their
+place, data and title, and carry their numbers too, so programs that do not recalculate show them.
+PivotTables are saved as the values they show, so their slicers are not saved. **Download this
+sheet as .csv** saves the values as they show.
 
 **File → Import** adds the sheets of an `.xlsx` or `.csv` file to the workbook you have open.
 
@@ -155,8 +171,11 @@ sheets. Other kinds open as the closest of these (a radar chart as lines, a bubb
 scatter). A chart's own colours, fonts, axis settings, trendlines and data labels are not kept: it
 takes FlowLabs' style.
 
-Not carried over from Excel files: VBA macros (FlowLabs never runs them), pictures, sparklines and
-slicers.
+Sparklines in an Excel file open as sparklines, with their colours, marked points, axis and scale,
+and slicers on tables open as slicers, with what they keep. A sparkline's date axis is not kept.
+
+Not carried over from Excel files: VBA macros (FlowLabs never runs them), pictures, PivotTables
+(their values come in as cells) and their slicers, and timelines.
 
 ## From a sheet to a model
 

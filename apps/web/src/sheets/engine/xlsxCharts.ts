@@ -224,16 +224,16 @@ export function chartFromParsed(parsed: Parsed, ownSheet: string, uids: Map<stri
 }
 
 /** The charts in a sheet's drawing part. `uids`: every sheet's uid by its lowercased name. */
-export function readSheetCharts(files: PartFiles, drawingPath: string, json: SheetJSON, uids: Map<string, number>): ChartDef[] {
+/** Each anchored shape in a drawing part, with its box in sheet pixels. */
+export function readDrawingAnchors(files: PartFiles, drawingPath: string, json: SheetJSON): { box: { x: number; y: number; w: number; h: number }; node: XmlNode }[] {
   const xml = files.read(drawingPath);
   if (!xml) return [];
-  const rels = files.rels(drawingPath);
   const { colStart, rowStart } = jsonGrid(json);
   const marker = (n: XmlNode | undefined) => ({
     x: colStart(number(kid(n, "col"))) + number(kid(n, "colOff")) / EMU,
     y: rowStart(number(kid(n, "row"))) + number(kid(n, "rowOff")) / EMU,
   });
-  const out: ChartDef[] = [];
+  const out: { box: { x: number; y: number; w: number; h: number }; node: XmlNode }[] = [];
   for (const anchor of parseXml(xml).children) {
     let box: { x: number; y: number; w: number; h: number } | null = null;
     const ext = kid(anchor, "ext");
@@ -247,16 +247,31 @@ export function readSheetCharts(files: PartFiles, drawingPath: string, json: She
       const pos = kid(anchor, "pos");
       box = { x: Number(pos?.attrs.x ?? 0) / EMU, y: Number(pos?.attrs.y ?? 0) / EMU, ...size };
     }
-    if (!box) continue;
-    for (const frame of findAll(anchor, "graphicFrame")) {
+    if (box) out.push({ box, node: anchor });
+  }
+  return out;
+}
+
+export function readSheetCharts(files: PartFiles, drawingPath: string, json: SheetJSON, uids: Map<string, number>): ChartDef[] {
+  const rels = files.rels(drawingPath);
+  const out: ChartDef[] = [];
+  for (const { box, node } of readDrawingAnchors(files, drawingPath, json))
+    for (const frame of findAll(node, "graphicFrame")) {
       const target = rels.get(find(frame, "chart")?.attrs.id ?? "")?.target;
       const chartXml = target ? files.read(target) : null;
       const parsed = chartXml ? parseChartXml(chartXml) : null;
       const made = parsed && chartFromParsed(parsed, json.name, uids, box);
       if (made) out.push(made);
     }
-  }
   return out;
+}
+
+/** A shape anchored over a box of the sheet (moving with its cells, keeping its size). */
+export function anchorXml(sheet: Sheet, box: { x: number; y: number; w: number; h: number }, inner: string): string {
+  const { colAt, rowAt } = sheetGrid(sheet);
+  const at = (col: { index: number; offset: number }, row: { index: number; offset: number }) =>
+    `<xdr:col>${col.index}</xdr:col><xdr:colOff>${Math.round(col.offset * EMU)}</xdr:colOff><xdr:row>${row.index}</xdr:row><xdr:rowOff>${Math.round(row.offset * EMU)}</xdr:rowOff>`;
+  return `<xdr:twoCellAnchor editAs="oneCell"><xdr:from>${at(colAt(box.x), rowAt(box.y))}</xdr:from><xdr:to>${at(colAt(box.x + box.w), rowAt(box.y + box.h))}</xdr:to>${inner}<xdr:clientData/></xdr:twoCellAnchor>`;
 }
 
 // ----------------------------------------------------------------------------------- writing
@@ -338,8 +353,8 @@ export function chartXml(wb: Workbook, owner: Sheet, chart: ChartDef): string | 
 
 /** A sheet's charts as a drawing part, its relationships and one chart part each. `drawing` and
     `firstChart` number the parts across the workbook. */
-export function writeSheetCharts(wb: Workbook, sheet: Sheet, drawing: number, firstChart: number): { files: [string, string][]; charts: string[]; drawingPath: string } | null {
-  const { colAt, rowAt } = sheetGrid(sheet);
+/** The sheet's drawing: its charts, and `more` shapes (its slicers). Null when it has neither. */
+export function writeSheetCharts(wb: Workbook, sheet: Sheet, drawing: number, firstChart: number, more: string[] = []): { files: [string, string][]; charts: string[]; drawingPath: string } | null {
   const anchors: string[] = [];
   const rels: string[] = [];
   const files: [string, string][] = [];
@@ -353,15 +368,14 @@ export function writeSheetCharts(wb: Workbook, sheet: Sheet, drawing: number, fi
     charts.push(path);
     const id = `rId${charts.length}`;
     rels.push(`<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart${n}.xml"/>`);
-    const at = (col: { index: number; offset: number }, row: { index: number; offset: number }) =>
-      `<xdr:col>${col.index}</xdr:col><xdr:colOff>${Math.round(col.offset * EMU)}</xdr:colOff><xdr:row>${row.index}</xdr:row><xdr:rowOff>${Math.round(row.offset * EMU)}</xdr:rowOff>`;
     anchors.push(
-      `<xdr:twoCellAnchor editAs="oneCell"><xdr:from>${at(colAt(chart.x), rowAt(chart.y))}</xdr:from><xdr:to>${at(colAt(chart.x + chart.w), rowAt(chart.y + chart.h))}</xdr:to>` +
+      anchorXml(sheet, chart,
         `<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${charts.length + 1}" name="${escapeXml(chart.title || `Chart ${charts.length}`)}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>` +
-        `<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="${id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>`,
+        `<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="${id}"/></a:graphicData></a:graphic></xdr:graphicFrame>`),
     );
   }
-  if (!charts.length) return null;
+  anchors.push(...more);
+  if (!anchors.length) return null;
   const drawingPath = `xl/drawings/drawing${drawing}.xml`;
   files.push([drawingPath, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${anchors.join("")}</xdr:wsDr>`]);
   files.push([`xl/drawings/_rels/drawing${drawing}.xml.rels`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels.join("")}</Relationships>`]);
