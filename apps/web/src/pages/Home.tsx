@@ -156,7 +156,7 @@ export function Home({ open }: { open: (id: string) => void }) {
         <SectionNav current="projects" onProjects={() => undefined} />
       </TopBar>
       <main
-        className="content"
+        className="content dotted"
         onDragEnter={(e) => {
           if (!e.dataTransfer.types.includes("Files")) return;
           depth.current += 1;

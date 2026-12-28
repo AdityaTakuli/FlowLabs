@@ -213,6 +213,8 @@ input[type="checkbox"] { accent-color: var(--ink); min-height: 0; width: 16px; h
 .crumb input { background: transparent; border-color: transparent; font-weight: 600; color: var(--text); width: 240px; min-height: 32px; }
 .crumb input:hover, .crumb input:focus { border-color: var(--rule-strong); background: var(--sheet); }
 .content { min-height: 0; overflow: auto; position: relative; }
+/* Faint graph-paper dots behind the home page. */
+.content.dotted { background-image: radial-gradient(circle, var(--grid-major) 1px, transparent 1.4px); background-size: 22px 22px; }
 /* pages fill the window; text keeps its own readable width */
 .page { width: 100%; padding: 28px clamp(20px, 2.4vw, 44px) 80px; }
 
