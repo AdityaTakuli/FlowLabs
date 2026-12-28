@@ -8,7 +8,7 @@ import { FUNCTIONS } from "../engine/functions";
 import { helpFor } from "../engine/help";
 import { parse, ParseError, refText, shiftFormula, tokenize } from "../engine/parser";
 import { formatValue } from "../engine/format";
-import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, type Sheet, type Workbook } from "../engine/workbook";
+import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, type Sheet, type SheetJSON, type Workbook } from "../engine/workbook";
 import { useApp } from "../../context";
 import { Icon } from "../../components/Icon";
 import { useAiTarget } from "../../components/AiPanel";
@@ -615,31 +615,44 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
       const incoming = isCsv ? { format: "flowlabs-workbook" as const, version: 1 as const, sheets: [csvSheet(file.name.replace(/\.[^.]+$/, "").slice(0, 31), parseCsv(new TextDecoder().decode(bytes)))], styles: [{}, { format: "yyyy-mm-dd" }], names: [] } : await readXlsx(bytes);
       let first: number | null = null;
       wb.transact(`Import ${file.name}`, () => {
+        // the file's sheets become new sheets here, with new uids: charts point at the new ones
+        const uidOf = new Map<number, number>();
+        const made: [SheetJSON, Sheet][] = [];
         for (const json of incoming.sheets) {
           let name = json.name;
           let n = 2;
           while (wb.sheetByName(name)) name = `${json.name.slice(0, 27)} (${n++})`;
-          const made = wb.addSheet(name);
-          if (first === null) first = made.uid;
+          const sheetMade = wb.addSheet(name);
+          if (json.uid !== undefined) uidOf.set(json.uid, sheetMade.uid);
+          made.push([json, sheetMade]);
+          if (first === null) first = sheetMade.uid;
           // styles come with their own ids: map them into this workbook's list
           for (const [r, c, cell] of json.cells) {
             const st = cell.s ? incoming.styles[cell.s] : undefined;
             const s2 = st ? wb.styleId(st) : undefined;
-            if (cell.f !== undefined) wb.putCell(made, r, c, { v: null, f: cell.f, s: s2, note: cell.n });
+            if (cell.f !== undefined) wb.putCell(sheetMade, r, c, { v: null, f: cell.f, s: s2, note: cell.n });
             else {
               const v = cell.v && typeof cell.v === "object" ? null : (cell.v ?? null);
-              wb.putCell(made, r, c, { v, s: s2, note: cell.n });
+              wb.putCell(sheetMade, r, c, { v, s: s2, note: cell.n });
             }
           }
-          wb.setSheetProp(made, "colWidths", new Map(json.colWidths ?? []));
-          wb.setSheetProp(made, "rowHeights", new Map(json.rowHeights ?? []));
-          wb.setSheetProp(made, "merges", json.merges ?? []);
-          wb.setSheetProp(made, "freezeRows", json.freezeRows ?? 0);
-          wb.setSheetProp(made, "freezeCols", json.freezeCols ?? 0);
-          if (json.filter) wb.setSheetProp(made, "filter", json.filter);
-          wb.setSheetProp(made, "validations", json.validations ?? []);
-          wb.setSheetProp(made, "conditionals", json.conditionals ?? []);
-          wb.setSheetProp(made, "tables", json.tables ?? []);
+          wb.setSheetProp(sheetMade, "colWidths", new Map(json.colWidths ?? []));
+          wb.setSheetProp(sheetMade, "rowHeights", new Map(json.rowHeights ?? []));
+          wb.setSheetProp(sheetMade, "merges", json.merges ?? []);
+          wb.setSheetProp(sheetMade, "freezeRows", json.freezeRows ?? 0);
+          wb.setSheetProp(sheetMade, "freezeCols", json.freezeCols ?? 0);
+          if (json.filter) wb.setSheetProp(sheetMade, "filter", json.filter);
+          wb.setSheetProp(sheetMade, "validations", json.validations ?? []);
+          wb.setSheetProp(sheetMade, "conditionals", json.conditionals ?? []);
+          wb.setSheetProp(sheetMade, "tables", json.tables ?? []);
+        }
+        for (const [json, sheetMade] of made) {
+          const charts = (json.charts ?? []).flatMap((chart) => {
+            if (chart.sheet === undefined) return [chart];
+            const to = uidOf.get(chart.sheet);
+            return to === undefined ? [] : [{ ...chart, sheet: to }];
+          });
+          if (charts.length) wb.setSheetProp(sheetMade, "charts", charts);
         }
         for (const n of incoming.names ?? []) {
           try {

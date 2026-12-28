@@ -7,6 +7,7 @@ import { CellError, parseNumber } from "./values";
 import { escapeXml, kid, kids, parseXml, textOf, unzip, zip, type XmlNode } from "./zip";
 import type { BorderEdge, CellJSON, Conditional, SheetJSON, Style, TableDef, Validation, Workbook, WorkbookJSON } from "./workbook";
 import { uid } from "./features";
+import { readSheetCharts, writeSheetCharts } from "./xlsxCharts";
 
 const PX_PER_CHAR = 7;
 const colPx = (chars: number) => Math.round(chars * PX_PER_CHAR + 5);
@@ -234,10 +235,11 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
   const sheets: SheetJSON[] = [];
   const sheetNodes = kids(kid(wbRoot, "sheets"), "sheet");
   const tables: TableDef[][] = [];
+  const drawings: { json: SheetJSON; path: string }[] = [];
   for (const [index, node] of sheetNodes.entries()) {
     const rel = wbRels.get(node.attrs.id ?? "");
     const name = node.attrs.name ?? `Sheet${index + 1}`;
-    const json: SheetJSON = { name, cells: [], hidden: node.attrs.state === "hidden" || node.attrs.state === "veryHidden" ? true : undefined };
+    const json: SheetJSON = { uid: index + 1, name, cells: [], hidden: node.attrs.state === "hidden" || node.attrs.state === "veryHidden" ? true : undefined };
     sheets.push(json);
     tables.push([]);
     if (!rel) continue;
@@ -436,6 +438,15 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
       }
     }
     json.tables = tables[index];
+    const drawing = sheetRels.get(kid(root, "drawing")?.attrs.id ?? "");
+    if (drawing) drawings.push({ json, path: drawing.target });
+  }
+  // charts last: their data may be on a sheet after theirs
+  const uids = new Map(sheets.map((s) => [s.name.toLowerCase(), s.uid!]));
+  const parts = { read: (path: string) => read(files, path), rels: (path: string) => rels(files, path) };
+  for (const { json, path } of drawings) {
+    const charts = readSheetCharts(parts, path, json, uids);
+    if (charts.length) json.charts = charts;
   }
   const names = kids(kid(wbRoot, "definedNames"), "definedName")
     .filter((n) => !(n.attrs.name ?? "").startsWith("_xlnm.") && n.attrs.hidden !== "1")
@@ -511,6 +522,9 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
   const tableFiles: [string, string][] = [];
   const sheetRels: [string, string][] = [];
   let tableCount = 0;
+  const chartFiles: [string, string][] = [];
+  const drawingParts: string[] = [];
+  const chartParts: string[] = [];
   wb.sheets.forEach((sheet, index) => {
     const rows = new Map<number, string[]>();
     const sorted = [...sheet.cells.entries()].sort((a, b) => a[0] - b[0]);
@@ -636,9 +650,18 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
       return `<tablePart r:id="rIdT${tableCount}"/>`;
     });
     const parts = tableParts.length ? `<tableParts count="${tableParts.length}">${tableParts.join("")}</tableParts>` : "";
+    const drawn = sheet.charts.length ? writeSheetCharts(wb, sheet, drawingParts.length + 1, chartParts.length + 1) : null;
+    let drawingXml = "";
+    if (drawn) {
+      chartFiles.push(...drawn.files);
+      drawingParts.push(drawn.drawingPath);
+      chartParts.push(...drawn.charts);
+      relEntries.push(`<Relationship Id="rIdD1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing${drawingParts.length}.xml"/>`);
+      drawingXml = '<drawing r:id="rIdD1"/>';
+    }
     sheetFiles.push([
       `xl/worksheets/sheet${index + 1}.xml`,
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="${dimension}"/>${views}<sheetFormatPr defaultRowHeight="18" defaultColWidth="${colChars(96).toFixed(2)}"/>${colXml}<sheetData>${rowXml.join("")}</sheetData>${filter}${merges}${cfXml}${dvXml}${parts}</worksheet>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="${dimension}"/>${views}<sheetFormatPr defaultRowHeight="18" defaultColWidth="${colChars(96).toFixed(2)}"/>${colXml}<sheetData>${rowXml.join("")}</sheetData>${filter}${merges}${cfXml}${dvXml}${drawingXml}${parts}</worksheet>`,
     ]);
     if (relEntries.length) sheetRels.push([`xl/worksheets/_rels/sheet${index + 1}.xml.rels`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relEntries.join("")}</Relationships>`]);
   });
@@ -652,7 +675,7 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
   const workbookRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${wb.sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rId${n + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId${n + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`;
   const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${numFmts.length ? `<numFmts count="${numFmts.length}">${numFmts.join("")}</numFmts>` : ""}<fonts count="${fonts.length}">${fonts.join("")}</fonts><fills count="${fills.length}">${fills.join("")}</fills><borders count="${borders.length}">${borders.join("")}</borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${xfs.length}">${xfs.join("")}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>${dxfs.length ? `<dxfs count="${dxfs.length}">${dxfs.join("")}</dxfs>` : '<dxfs count="0"/>'}</styleSheet>`;
   const sharedXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${strings.length}" uniqueCount="${strings.length}">${strings.map((s) => `<si><t${/^\s|\s$|\n/.test(s) ? ' xml:space="preserve"' : ""}>${escapeXml(s)}</t></si>`).join("")}</sst>`;
-  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${wb.sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}${tableFiles.map(([p]) => `<Override PartName="/${p}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`).join("")}<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>`;
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${wb.sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}${tableFiles.map(([p]) => `<Override PartName="/${p}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`).join("")}${drawingParts.map((p) => `<Override PartName="/${p}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`).join("")}${chartParts.map((p) => `<Override PartName="/${p}" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`).join("")}<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>`;
   const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>`;
   const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
   const core = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:creator>FlowLabs</dc:creator><dcterms:created xsi:type="dcterms:W3CDTF">${now}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">${now}</dcterms:modified></cp:coreProperties>`;
@@ -669,6 +692,7 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
     ...sheetFiles,
     ...sheetRels,
     ...tableFiles,
+    ...chartFiles,
   ]);
 }
 

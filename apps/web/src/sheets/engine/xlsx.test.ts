@@ -3,9 +3,11 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { key } from "./address";
-import { applyFilter, createTable, toggleFilter, uid } from "./features";
+import { applyFilter, chartData, chartSource, createTable, toggleFilter, uid } from "./features";
 import { csvWorkbook, parseCsv, readXlsx, writeCsv, writeXlsx } from "./xlsx";
-import { Workbook } from "./workbook";
+import { parseChartRef } from "./xlsxCharts";
+import { unzip } from "./zip";
+import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, Workbook, type ChartDef, type Sheet } from "./workbook";
 
 const fixture = (name: string) => new Uint8Array(readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))));
 
@@ -119,5 +121,108 @@ describe("CSV", () => {
     expect(wb.value(s, 1, 1)).toBe(1.5);
     expect(wb.display(s, 1, 2).text).toBe("2024-01-02");
     expect(writeCsv(wb)).toBe("name,amount,day\r\nAnn,1.5,2024-01-02\r\nBob,2,2024-01-03");
+  });
+});
+
+describe("charts in .xlsx", () => {
+  const strip = (c: ChartDef) => ({ kind: c.kind, data: c.data, title: c.title, legend: c.legend, byRows: c.byRows ?? false, sheet: c.sheet, header: c.header, labels: c.labels });
+
+  it("reads the charts openpyxl draws", async () => {
+    const wb = Workbook.fromJSON(await readXlsx(fixture("charts.xlsx")));
+    const [sales, summary, points] = wb.sheets as [Sheet, Sheet, Sheet];
+    expect(sales.charts.map((c) => c.kind)).toEqual(["column", "line", "area"]);
+    const [col, line, area] = sales.charts as [ChartDef, ChartDef, ChartDef];
+    expect(strip(col)).toEqual({ kind: "column", data: { r1: 0, c1: 0, r2: 6, c2: 2 }, title: "Sales by month", legend: true, byRows: false, sheet: undefined, header: true, labels: true });
+    expect(line.title).toBe("Trend");
+    // no names: the block starts under the header row; no legend
+    expect(area).toMatchObject({ data: { r1: 1, c1: 0, r2: 6, c2: 1 }, header: false, labels: true, legend: false });
+    // anchored at E2: where column E and row 2 start on this sheet
+    expect(col.x).toBe(4 * DEFAULT_COL_WIDTH);
+    expect(col.y).toBe(DEFAULT_ROW_HEIGHT);
+    expect(col.w).toBeGreaterThan(300);
+    // charts on another sheet draw the Sales sheet's data
+    expect(summary.charts.map((c) => [c.kind, c.sheet])).toEqual([["pie", sales.uid], ["stackedbar", sales.uid]]);
+    expect(summary.charts[0]).toMatchObject({ title: "North by month", data: { r1: 0, c1: 0, r2: 6, c2: 1 } });
+    const pie = chartData(wb, chartSource(wb, summary, summary.charts[0]!)!, summary.charts[0]!.data, false, summary.charts[0]);
+    expect(pie.categories).toEqual(["Jan", "Feb", "Mar", "Apr", "May", "Jun"]);
+    expect(pie.series.map((s) => [s.name, s.values[5]])).toEqual([["North", 210]]);
+    // a scatter on a sheet whose name needs quotes: X from the first column
+    const scatter = points.charts[0]!;
+    expect(scatter).toMatchObject({ kind: "scatter", title: "Price and units", data: { r1: 0, c1: 0, r2: 6, c2: 1 }, labels: true });
+    expect(chartData(wb, points, scatter.data, false, { ...scatter, scatter: true }).xs).toEqual([1.5, 2, 2.5, 3, 3.5, 4]);
+  });
+
+  it("writes charts that read back the same", async () => {
+    const wb = Workbook.fromJSON(await readXlsx(fixture("charts.xlsx")));
+    const again = Workbook.fromJSON(await readXlsx(await writeXlsx(wb)));
+    wb.sheets.forEach((sheet, i) => {
+      const other = again.sheets[i]!;
+      expect(other.charts.map(strip)).toEqual(sheet.charts.map(strip));
+      other.charts.forEach((c, k) => {
+        const was = sheet.charts[k]!;
+        for (const side of ["x", "y", "w", "h"] as const) expect(Math.abs(c[side] - was[side])).toBeLessThanOrEqual(1);
+      });
+    });
+  });
+
+  it("writes the parts other programs need", async () => {
+    const wb = new Workbook();
+    const sheet = wb.sheets[0]!;
+    wb.renameSheet(sheet, "Q1 & Q2");
+    [["Region", "Sales", "Profit"], ["East", 10, 2], ["West", 20, 5.5], ["North", null, 1]].forEach((row, r) => row.forEach((v, c) => v !== null && wb.setInput(sheet, r, c, String(v))));
+    wb.setSheetProp(sheet, "charts", [
+      { id: uid(), kind: "stacked", data: { r1: 0, c1: 0, r2: 3, c2: 2 }, title: "Totals <by> region", x: 400, y: 30, w: 480, h: 300, legend: true },
+      { id: uid(), kind: "doughnut", data: { r1: 0, c1: 0, r2: 3, c2: 1 }, title: "", x: 400, y: 360, w: 300, h: 240, legend: false },
+    ]);
+    const files = await unzip(await writeXlsx(wb));
+    const text = (path: string) => new TextDecoder().decode(files.get(path)!);
+    expect(text("[Content_Types].xml")).toContain('PartName="/xl/charts/chart2.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"');
+    expect(text("[Content_Types].xml")).toContain('PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"');
+    expect(text("xl/worksheets/sheet1.xml")).toContain('<drawing r:id="rIdD1"/>');
+    expect(text("xl/worksheets/_rels/sheet1.xml.rels")).toContain('Target="../drawings/drawing1.xml"');
+    expect(text("xl/drawings/_rels/drawing1.xml.rels")).toContain('Target="../charts/chart1.xml"');
+    const bar = text("xl/charts/chart1.xml");
+    expect(bar).toContain("<c:f>'Q1 &amp; Q2'!$B$2:$B$4</c:f>");
+    expect(bar).toContain("<c:f>'Q1 &amp; Q2'!$A$2:$A$4</c:f>");
+    expect(bar).toContain('<c:grouping val="stacked"/>');
+    expect(bar).toContain("Totals &lt;by&gt; region");
+    // cached values, with the empty cell left out
+    expect(bar).toContain('<c:ptCount val="3"/><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache>');
+    expect(text("xl/charts/chart2.xml")).toContain("<c:doughnutChart>");
+    expect(text("xl/charts/chart2.xml")).not.toContain("<c:legend>");
+    // every part is well-formed: each opened element is closed
+    for (const path of ["xl/charts/chart1.xml", "xl/charts/chart2.xml", "xl/drawings/drawing1.xml"]) {
+      const body = text(path).replace(/<\?xml[^>]*\?>/, "");
+      const open = (body.match(/<[a-zA-Z][^>]*[^/]>/g) ?? []).length;
+      const close = (body.match(/<\/[^>]+>/g) ?? []).length;
+      expect(open).toBe(close);
+    }
+  });
+
+  it("leaves out a chart whose data sheet is gone, and reads none from a file without", async () => {
+    const wb = new Workbook();
+    const sheet = wb.sheets[0]!;
+    wb.setSheetProp(sheet, "charts", [{ id: uid(), kind: "column", data: { r1: 0, c1: 0, r2: 3, c2: 1 }, title: "", x: 0, y: 0, w: 300, h: 200, legend: true, sheet: 99 }]);
+    const files = await unzip(await writeXlsx(wb));
+    expect([...files.keys()].some((p) => p.includes("chart"))).toBe(false);
+    expect((await readXlsx(fixture("openpyxl.xlsx"))).sheets.every((s) => !s.charts)).toBe(true);
+  });
+
+  it("reads chart references as Excel writes them", () => {
+    expect(parseChartRef("Sheet1!$B$2:$B$9")).toEqual({ sheet: "Sheet1", area: { r1: 1, c1: 1, r2: 8, c2: 1 } });
+    expect(parseChartRef("'It''s, mine'!$A$1")).toEqual({ sheet: "It's, mine", area: { r1: 0, c1: 0, r2: 0, c2: 0 } });
+    expect(parseChartRef("(Sheet1!$B$2:$B$3,Sheet1!$B$5:$B$6)")).toEqual({ sheet: "Sheet1", area: { r1: 1, c1: 1, r2: 2, c2: 1 } });
+    expect(parseChartRef("[1]Other!$A$1")).toBeNull();
+    expect(parseChartRef("{1,2,3}")).toBeNull();
+  });
+
+  it("charts follow rows inserted on their data's sheet", async () => {
+    const wb = Workbook.fromJSON(await readXlsx(fixture("charts.xlsx")));
+    const [sales, summary] = wb.sheets as [Sheet, Sheet];
+    wb.shift(sales, "rows", 0, 2);
+    expect(summary.charts[0]!.data).toEqual({ r1: 2, c1: 0, r2: 8, c2: 1 });
+    expect(sales.charts[0]!.data).toEqual({ r1: 2, c1: 0, r2: 8, c2: 2 });
+    wb.shift(summary, "rows", 0, 5);
+    expect(summary.charts[0]!.data).toEqual({ r1: 2, c1: 0, r2: 8, c2: 1 });
   });
 });

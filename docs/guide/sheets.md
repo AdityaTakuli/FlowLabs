@@ -110,9 +110,12 @@ From the **Data** menu:
 - **PivotTable** summarizes a table: pick fields for rows, columns, values (sum, count, average,
   max, min, distinct count) and filters in the pane on the right. Refresh it after the data
   changes.
-- **Chart** (**Alt+F1**): column, stacked column, bar, line, area, pie, doughnut and scatter,
-  floating over the sheet. Drag to move, drag the corner to resize, double-click to edit, Delete to
-  remove.
+- **Chart** (**Alt+F1**): column, stacked column, bar, stacked bar, line, area, pie, doughnut and
+  scatter, floating over the sheet and redrawn as the cells change. Drag to move, drag the corner
+  to resize, double-click to edit, Delete to remove. The data can be on another sheet: type
+  `Data!A1:C13` (or `'Sales 2025'!A1:C13`) as its range. FlowLabs works out whether the first row
+  holds the series' names and the first column the labels (a scatter's X values); the two boxes in
+  the chart's window change that when it guesses wrong.
 - **Text to columns** splits a column by commas, tabs, spaces or any character, or by fixed widths.
 - **Remove duplicates** keeps the first of rows that repeat in the columns you choose.
 - **Flash fill** (**Ctrl+E**): type one or two examples next to the data (such as `Lee, Ann` beside
@@ -139,13 +142,21 @@ the values themselves with data bars, colour scales and icon sets. **Manage rule
 
 **File → Download as Excel** saves an `.xlsx` that Excel, Google Sheets, Numbers and LibreOffice
 open: values, formulas, number formats, fonts, fills, borders, alignment, merged cells, column
-widths, row heights, frozen panes, filters, tables, data validation, conditional formatting and
-names. **Download this sheet as .csv** saves the values as they show.
+widths, row heights, frozen panes, filters, tables, data validation, conditional formatting, names
+and charts. Charts in the file keep their place, data and title, and carry their numbers too, so
+programs that do not recalculate show them. **Download this sheet as .csv** saves the values as
+they show.
 
 **File → Import** adds the sheets of an `.xlsx` or `.csv` file to the workbook you have open.
 
-Not carried over from Excel files: VBA macros (FlowLabs never runs them), pictures and charts
-drawn in Excel, sparklines, and slicers.
+Charts in an Excel file open as charts: columns, bars (stacked too), lines, areas, pies, doughnuts
+and scatter charts, where Excel put them, drawing the cells they draw there, also from other
+sheets. Other kinds open as the closest of these (a radar chart as lines, a bubble chart as a
+scatter). A chart's own colours, fonts, axis settings, trendlines and data labels are not kept: it
+takes FlowLabs' style.
+
+Not carried over from Excel files: VBA macros (FlowLabs never runs them), pictures, sparklines and
+slicers.
 
 ## From a sheet to a model
 

@@ -141,7 +141,7 @@ export interface Conditional {
 }
 export interface ChartDef {
   id: string;
-  kind: "column" | "bar" | "line" | "area" | "pie" | "doughnut" | "scatter" | "stacked";
+  kind: "column" | "bar" | "line" | "area" | "pie" | "doughnut" | "scatter" | "stacked" | "stackedbar";
   data: Area;
   title: string;
   x: number;
@@ -150,6 +150,12 @@ export interface ChartDef {
   h: number;
   byRows?: boolean;
   legend: boolean;
+  /** The sheet the data is on (its uid), when it is not the chart's own sheet. */
+  sheet?: number;
+  /** Whether the data's first row holds the series' names; worked out from the cells when unset. */
+  header?: boolean;
+  /** Whether its first column holds the labels (a scatter's X); worked out when unset. */
+  labels?: boolean;
 }
 export interface PivotDef {
   id: string;
@@ -740,10 +746,13 @@ export class Workbook {
       sheet.tables = move(sheet.tables);
       sheet.validations = move(sheet.validations);
       sheet.conditionals = move(sheet.conditionals);
-      sheet.charts = sheet.charts.flatMap((ch) => {
-        const area = shiftArea(ch.data, rows, at, count);
-        return area ? [{ ...ch, data: area }] : [];
-      });
+      // charts follow their data, which may be on another sheet than the chart
+      for (const other of this.sheets)
+        other.charts = other.charts.flatMap((ch) => {
+          if ((ch.sheet ?? other.uid) !== sheet.uid) return [ch];
+          const area = shiftArea(ch.data, rows, at, count);
+          return area ? [{ ...ch, data: area }] : [];
+        });
       sheet.pivots = sheet.pivots.flatMap((p) => {
         const r = rows ? moveIndex(p.row) : p.row;
         const c = rows ? p.col : moveIndex(p.col);

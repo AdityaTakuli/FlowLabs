@@ -2,10 +2,10 @@
 // Conditional Formatting, Text to Columns, Remove Duplicates, Tables, PivotTables, charts and Paste Special.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { type Area, cellName, colName, parseArea } from "../engine/address";
+import { type Area, cellName, colName, parseArea, quoteSheet } from "../engine/address";
 import type { PasteMode } from "../engine/fill";
 import {
-  AGG_LABELS, buildPivot, chartData, columnValues, createTable, pivotFields, region, removeDuplicates, setColumnFilter, sortRange, TABLE_STYLES, targetArea, textToColumns, uid, type SortKey,
+  AGG_LABELS, buildPivot, chartData, chartSource, columnValues, createTable, pivotFields, region, removeDuplicates, setColumnFilter, sortRange, TABLE_STYLES, targetArea, textToColumns, uid, type SortKey,
 } from "../engine/features";
 import { formatValue } from "../engine/format";
 import type { ChartDef, Conditional, FilterSpec, PivotDef, Sheet, Validation, Workbook } from "../engine/workbook";
@@ -731,17 +731,33 @@ export function PivotPanel({ wb, sheet, pivot, onClose, run }: { wb: Workbook; s
 // ------------------------------------------------------------------------------------ charts
 
 const CHART_KINDS: { id: ChartDef["kind"]; label: string }[] = [
-  { id: "column", label: "Column" }, { id: "stacked", label: "Stacked column" }, { id: "bar", label: "Bar" }, { id: "line", label: "Line" },
+  { id: "column", label: "Column" }, { id: "stacked", label: "Stacked column" }, { id: "bar", label: "Bar" }, { id: "stackedbar", label: "Stacked bar" }, { id: "line", label: "Line" },
   { id: "area", label: "Area" }, { id: "pie", label: "Pie" }, { id: "doughnut", label: "Doughnut" }, { id: "scatter", label: "Scatter" },
 ];
+
+/** "A1:C10" or "Data!A1:C10" ('My data'!A1:C10): the area and the sheet it is on (null: this one).
+    undefined when it is not a range or names no sheet there is. */
+export function chartRange(wb: Workbook, own: Sheet, text: string): { data: Area; sheet: Sheet } | undefined {
+  const bang = text.lastIndexOf("!");
+  const data = parseArea(bang < 0 ? text : text.slice(bang + 1));
+  if (!data) return undefined;
+  if (bang < 0) return { data, sheet: own };
+  let name = text.slice(0, bang).trim();
+  if (name.startsWith("'") && name.endsWith("'")) name = name.slice(1, -1).replace(/''/g, "'");
+  const sheet = wb.sheets.find((x) => x.name.toLowerCase() === name.toLowerCase());
+  return sheet ? { data, sheet } : undefined;
+}
 
 function ChartDialog({ chart, ...p }: Props & { chart?: ChartDef }) {
   const a = area(p);
   const [c, setC] = useState<ChartDef>(chart ?? { id: uid(), kind: "column", data: a, title: "", x: 0, y: 0, w: 480, h: 300, legend: true });
-  const [ref, setRef] = useState(`${cellName(c.data.r1, c.data.c1)}:${cellName(c.data.r2, c.data.c2)}`);
+  const source = chartSource(p.wb, p.sheet, c);
+  const [ref, setRef] = useState(`${source && source !== p.sheet ? `${quoteSheet(source.name)}!` : ""}${cellName(c.data.r1, c.data.c1)}:${cellName(c.data.r2, c.data.c2)}`);
+  const range = chartRange(p.wb, p.sheet, ref);
+  const shape = range ? chartData(p.wb, range.sheet, range.data, c.byRows, { header: c.header, labels: c.labels, scatter: c.kind === "scatter" }) : null;
   const save = () => {
-    const data = parseArea(ref);
-    if (!data) return p.notify("Type the chart's data range, such as A1:C10.", "error");
+    if (!range) return p.notify("Type the chart's data range, such as A1:C10, or Data!A1:C10 for cells on the sheet called Data.", "error");
+    const data = range.data;
     p.run(() => p.wb.transact(chart ? "Edit chart" : "Insert chart", () => {
       // a new chart goes just right of the data around it, level with its top
       const around = region(p.wb, p.sheet, data.r1, data.c1);
@@ -749,15 +765,13 @@ function ChartDialog({ chart, ...p }: Props & { chart?: ChartDef }) {
       for (let col = 0; col <= Math.max(data.c2, around.c2) + 1; col++) x += p.sheet.hiddenCols.has(col) ? 0 : (p.sheet.colWidths.get(col) ?? 96);
       let y = 0;
       for (let row = 0; row < data.r1; row++) y += p.sheet.hiddenRows.has(row) || p.sheet.filterHidden.has(row) ? 0 : (p.sheet.rowHeights.get(row) ?? 24);
-      const placed = chart ? { ...c, data } : { ...c, data, x: x + 12, y: y + 4 };
+      const where = range.sheet === p.sheet ? { sheet: undefined } : { sheet: range.sheet.uid };
+      const placed = chart ? { ...c, data, ...where } : { ...c, data, ...where, x: x + 12, y: y + 4 };
       p.wb.setSheetProp(p.sheet, "charts", [...p.sheet.charts.filter((x) => x.id !== c.id), placed]);
     }));
     p.onClose();
   };
-  const preview = useMemo(() => {
-    const data = parseArea(ref);
-    return data ? { ...c, data } : null;
-  }, [c, ref]);
+  const preview = useMemo(() => (range ? { ...c, data: range.data, sheet: range.sheet === p.sheet ? undefined : range.sheet.uid } : null), [c, range, p.sheet]);
   return (
     <Modal title={chart ? "Edit chart" : "Insert chart"} onClose={p.onClose} wide footer={
       <>
@@ -775,6 +789,8 @@ function ChartDialog({ chart, ...p }: Props & { chart?: ChartDef }) {
         <div className="field"><label htmlFor="chart-title">Title</label><input id="chart-title" value={c.title} onChange={(e) => setC({ ...c, title: e.target.value })} placeholder="Chart title" /></div>
         <label className="row small"><input type="checkbox" checked={Boolean(c.byRows)} onChange={(e) => setC({ ...c, byRows: e.target.checked })} /> Series in rows</label>
         <label className="row small"><input type="checkbox" checked={c.legend} onChange={(e) => setC({ ...c, legend: e.target.checked })} /> Legend</label>
+        <label className="row small"><input type="checkbox" checked={shape?.header ?? false} onChange={(e) => setC({ ...c, header: e.target.checked })} /> {c.byRows ? "First column" : "First row"} has the series' names</label>
+        <label className="row small"><input type="checkbox" checked={shape?.labels ?? false} onChange={(e) => setC({ ...c, labels: e.target.checked })} /> {c.byRows ? "First row" : "First column"} has the {c.kind === "scatter" ? "X values" : "labels"}</label>
       </div>
       {preview && <div className="sheet-chart-preview"><ChartSvg wb={p.wb} sheet={p.sheet} chart={preview} width={560} height={260} /></div>}
     </Modal>
@@ -791,8 +807,14 @@ function ticks(min: number, max: number, count = 5): number[] {
   return out;
 }
 
-export function ChartSvg({ wb, sheet, chart, width, height }: { wb: Workbook; sheet: Sheet; chart: ChartDef; width: number; height: number }) {
-  const { categories, series } = chartData(wb, sheet, chart.data, chart.byRows);
+export function ChartSvg({ wb, sheet: owner, chart, width, height }: { wb: Workbook; sheet: Sheet; chart: ChartDef; width: number; height: number }) {
+  const sheet = chartSource(wb, owner, chart);
+  if (!sheet) return <svg width={width} height={height}><text x={width / 2} y={height / 2} textAnchor="middle" className="chart-empty">The sheet with this chart's data was deleted</text></svg>;
+  return <ChartDrawing wb={wb} sheet={sheet} chart={chart} width={width} height={height} />;
+}
+
+function ChartDrawing({ wb, sheet, chart, width, height }: { wb: Workbook; sheet: Sheet; chart: ChartDef; width: number; height: number }) {
+  const { categories, series, xs: given } = chartData(wb, sheet, chart.data, chart.byRows, { header: chart.header, labels: chart.labels, scatter: chart.kind === "scatter" });
   const title = chart.title;
   const top = title ? 34 : 14;
   const legendH = chart.legend && chart.kind !== "pie" && chart.kind !== "doughnut" ? 22 : 0;
@@ -837,8 +859,8 @@ export function ChartSvg({ wb, sheet, chart, width, height }: { wb: Workbook; sh
   const bottom = 34 + legendH;
   const plotW = width - left - right;
   const plotH = height - top - bottom;
-  const horizontal = chart.kind === "bar";
-  const stacked = chart.kind === "stacked";
+  const horizontal = chart.kind === "bar" || chart.kind === "stackedbar";
+  const stacked = chart.kind === "stacked" || chart.kind === "stackedbar";
   const values = series.flatMap((s) => s.values.filter(Number.isFinite));
   let lo = Math.min(0, ...values);
   let hi = Math.max(0, ...values);
@@ -847,7 +869,7 @@ export function ChartSvg({ wb, sheet, chart, width, height }: { wb: Workbook; sh
     lo = Math.min(0, ...categories.map((_, i) => series.reduce((t, s) => t + (Number.isFinite(s.values[i]!) && s.values[i]! < 0 ? s.values[i]! : 0), 0)));
   }
   if (chart.kind === "scatter") {
-    const xs = categories.map((c, i) => Number(c.replace(/,/g, "")) || i + 1);
+    const xs = given ?? categories.map((c, i) => Number(c.replace(/,/g, "")) || i + 1);
     const tx = ticks(Math.min(...xs), Math.max(...xs));
     const ty = ticks(lo, hi);
     const x = (v: number) => left + ((v - tx[0]!) / (tx[tx.length - 1]! - tx[0]! || 1)) * plotW;
@@ -901,7 +923,7 @@ export function ChartSvg({ wb, sheet, chart, width, height }: { wb: Workbook; sh
             </g>
           );
         })}
-      {(chart.kind === "column" || chart.kind === "bar" || chart.kind === "stacked") &&
+      {(chart.kind === "column" || chart.kind === "bar" || chart.kind === "stacked" || chart.kind === "stackedbar") &&
         categories.map((_, i) => {
           let up = 0;
           let down = 0;

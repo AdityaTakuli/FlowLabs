@@ -6,7 +6,7 @@ import { formatValue } from "./format";
 import { parse, refText, shiftFormula, tokenize } from "./parser";
 import { CellError, compareValues, isMatrix, Matrix, parseNumber, type Scalar } from "./values";
 import { parseDate } from "./dates";
-import type { AutoFilter, FilterSpec, PivotDef, Sheet, Style, TableDef, Validation, Workbook } from "./workbook";
+import type { AutoFilter, ChartDef, FilterSpec, PivotDef, Sheet, Style, TableDef, Validation, Workbook } from "./workbook";
 
 export const uid = () => Math.random().toString(36).slice(2, 10);
 const inArea = (a: Area, r: number, c: number) => r >= a.r1 && r <= a.r2 && c >= a.c1 && c <= a.c2;
@@ -972,29 +972,56 @@ export interface Series {
 }
 export const SERIES_COLORS = ["#4472c4", "#ed7d31", "#a5a5a5", "#ffc000", "#5b9bd5", "#70ad47", "#264478", "#9e480e", "#636363", "#997300"];
 
-/** A chart's categories and series from its range: first column (or row) labels, first row names. */
-export function chartData(wb: Workbook, sheet: Sheet, data: Area, byRows = false): { categories: string[]; series: Series[]; xs?: number[] } {
+/** The sheet a chart's data is on: its own, or the one it names (null when that sheet is gone). */
+export function chartSource(wb: Workbook, owner: Sheet, chart: ChartDef): Sheet | null {
+  if (chart.sheet === undefined || chart.sheet === owner.uid) return owner;
+  return wb.sheets.find((s) => s.uid === chart.sheet) ?? null;
+}
+
+export interface ChartRefs {
+  /** The cells of the labels along the axis (a scatter's X values), if any. */
+  categories: Area | null;
+  series: { name: Area | null; values: Area }[];
+}
+
+/** A chart's categories and series from its range: first column (or row) labels, first row names.
+    Unless the chart says, the first row is names when it has text (or an empty corner), and the
+    first column is labels when it has text, or an empty corner above it, or the chart is a scatter
+    (its first column is X). Also gives the cells each part came from (for .xlsx files). */
+export function chartData(wb: Workbook, sheet: Sheet, data: Area, byRows = false, given: { header?: boolean; labels?: boolean; scatter?: boolean } = {}): { categories: string[]; series: Series[]; xs?: number[]; header: boolean; labels: boolean; refs: ChartRefs } {
   const a = usedArea(wb, sheet, data);
   const get = (i: number, j: number) => (byRows ? wb.value(sheet, a.r1 + j, a.c1 + i) : wb.value(sheet, a.r1 + i, a.c1 + j));
   const show = (i: number, j: number) => (byRows ? text(wb, sheet, a.r1 + j, a.c1 + i) : text(wb, sheet, a.r1 + i, a.c1 + j));
+  const at = (i: number, j: number) => (byRows ? { r: a.r1 + j, c: a.c1 + i } : { r: a.r1 + i, c: a.c1 + j });
+  const line = (j: number, from: number, to: number): Area => {
+    const p = at(from, j);
+    const q = at(to, j);
+    return { r1: p.r, c1: p.c, r2: q.r, c2: q.c };
+  };
   const n = byRows ? a.c2 - a.c1 + 1 : a.r2 - a.r1 + 1; // points + header
   const m = byRows ? a.r2 - a.r1 + 1 : a.c2 - a.c1 + 1; // series + labels
-  const firstRowIsHeader = Array.from({ length: m }, (_, j) => get(0, j)).some((v) => typeof v === "string") || get(0, 0) === null;
-  const firstColIsLabels = Array.from({ length: n }, (_, i) => get(i, 0)).slice(firstRowIsHeader ? 1 : 0).some((v) => typeof v !== "number") || m === 1 ? m > 1 : false;
-  const startI = firstRowIsHeader ? 1 : 0;
-  const startJ = firstColIsLabels ? 1 : 0;
+  const emptyCorner = get(0, 0) === null || get(0, 0) === "";
+  const header = given.header ?? (Array.from({ length: m }, (_, j) => get(0, j)).some((v) => typeof v === "string" && v !== "") || emptyCorner);
+  const startI = header ? 1 : 0;
+  const labels =
+    m > 1 &&
+    (given.labels ?? (given.scatter || (header && emptyCorner) || Array.from({ length: n }, (_, i) => get(i, 0)).slice(startI).some((v) => typeof v !== "number")));
+  const startJ = labels ? 1 : 0;
   const categories: string[] = [];
-  for (let i = startI; i < n; i++) categories.push(firstColIsLabels ? show(i, 0) : String(i - startI + 1));
+  for (let i = startI; i < n; i++) categories.push(labels ? show(i, 0) : String(i - startI + 1));
   const series: Series[] = [];
+  const refs: ChartRefs = { categories: labels && n > startI ? line(0, startI, n - 1) : null, series: [] };
   for (let j = startJ; j < m; j++) {
     const values: number[] = [];
     for (let i = startI; i < n; i++) {
       const v = get(i, j);
       values.push(typeof v === "number" ? v : NaN);
     }
-    series.push({ name: firstRowIsHeader ? show(0, j) || `Series ${j}` : `Series ${j - startJ + 1}`, values, color: SERIES_COLORS[(j - startJ) % SERIES_COLORS.length]! });
+    series.push({ name: header ? show(0, j) || `Series ${j}` : `Series ${j - startJ + 1}`, values, color: SERIES_COLORS[(j - startJ) % SERIES_COLORS.length]! });
+    if (n > startI) refs.series.push({ name: header ? line(j, 0, 0) : null, values: line(j, startI, n - 1) });
   }
-  return { categories, series };
+  const xs = given.scatter && labels ? Array.from({ length: n - startI }, (_, k) => get(k + startI, 0)).map((v, k) => (typeof v === "number" ? v : k + 1)) : undefined;
+  return { categories, series, xs, header, labels, refs };
 }
 
 export { Matrix };
