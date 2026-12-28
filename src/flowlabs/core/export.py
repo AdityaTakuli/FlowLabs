@@ -12,7 +12,7 @@ Tables::
     requirements.txt    pinned to the versions that trained the model
     MODEL_CARD.md       what the model is, how it was trained and how well it did
 
-Images: ``model.pt`` (TorchScript, needs only torch), ``model.onnx`` when the engine can write it,
+Images: ``model.pt2`` (torch.export, needs only torch), ``model.onnx`` when the engine can write it,
 ``labels.json``, ``preprocess.json``, ``predict.py``, ``requirements.txt`` and ``MODEL_CARD.md``.
 """
 
@@ -385,7 +385,7 @@ from PIL import Image
 HERE = Path(__file__).resolve().parent
 LABELS = json.loads((HERE / "labels.json").read_text(encoding="utf-8"))
 PREP = json.loads((HERE / "preprocess.json").read_text(encoding="utf-8"))
-MODEL = torch.jit.load(str(HERE / "model.pt"), map_location="cpu").eval()
+MODEL = torch.export.load(str(HERE / "model.pt2")).module()  # exported in eval mode
 
 
 def prepare(path):
@@ -553,9 +553,11 @@ def _image_files(ws: Workspace, record: dict[str, Any], result: dict[str, Any], 
 
     net, checkpoint = images.load_checkpoint(ws.inside(record["artifact"]))
     size, n_channels = checkpoint["size"], checkpoint["channels"]
-    example = torch.zeros(1, n_channels, size, size)
-    traced = torch.jit.trace(net, example)
-    traced.save(str(folder / "model.pt"))
+    # torch.export replaces TorchScript (torch.jit.trace is gone in PyTorch 2.16). The example is a
+    # batch of 2, as a batch of 1 would fix the batch size at 1.
+    example = torch.zeros(2, n_channels, size, size)
+    program = torch.export.export(net, (example,), dynamic_shapes=({0: torch.export.Dim("batch", min=1, max=4096)},))
+    torch.export.save(program, str(folder / "model.pt2"))
     try:
         torch.onnx.export(net, (example,), str(folder / "model.onnx"), input_names=["image"], output_names=["logits"],
                           dynamic_axes={"image": {0: "batch"}, "logits": {0: "batch"}}, dynamo=False)  # fmt: skip

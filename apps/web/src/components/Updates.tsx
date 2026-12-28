@@ -163,10 +163,11 @@ export function UpdateDialog({ initial, onClose, onChange }: { initial: UpdateIn
   const working = progress !== null && progress.stage !== "error";
   const how: Record<UpdateInfo["method"], string> = {
     deb: "FlowLabs downloads the new .deb and installs it. Ubuntu asks for your password, then FlowLabs starts again.",
+    tarball: "FlowLabs downloads the new version, installs it over this one and starts again.",
     macos: "FlowLabs downloads the new version, replaces itself and opens again.",
     windows: "FlowLabs downloads the new installer, which updates it and starts it again.",
     manual: "This copy of FlowLabs cannot replace itself. Download the new version from the release page.",
-    pip: "This FlowLabs runs from its Python package. Install the new release's package the way you installed this one (Guide, Engines).",
+    pip: "This FlowLabs runs from its Python package. To update it, run: flowlabs update",
   };
   return (
     <Modal

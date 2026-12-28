@@ -2,10 +2,14 @@ name: Desktop app
 
 # Builds the installable FlowLabs app for Linux, macOS and Windows.
 # Run it from the Actions tab, or push a v* tag to publish a release:
-#   1. "release" checks the tag matches the app's version and creates the GitHub release
+#   1. "release" checks the tag matches the app's version and creates the GitHub release as a draft
 #      (notes from docs/releases/<tag>.md);
 #   2. each build uploads its files to it, retrying when GitHub's upload times out;
-#   3. "manifest" writes latest.json (versions, sizes, SHA-256), which the app reads to update itself.
+#   3. "manifest" writes latest.json (versions, sizes, SHA-256), which the app reads to update itself,
+#      and then publishes the release.
+# The release stays a draft until every file and latest.json are on it, so "latest" (which the
+# one-line installers and the app's updater read) never points at a release still being built. If a
+# build fails, the release stays a draft: re-run the failed jobs and "manifest" publishes it.
 
 on:
   workflow_dispatch:
@@ -37,9 +41,9 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then exit 0; fi
           NOTES="docs/releases/$GITHUB_REF_NAME.md"
           if [ -f "$NOTES" ]; then
-            gh release create "$GITHUB_REF_NAME" --title "FlowLabs ${GITHUB_REF_NAME#v}" --notes-file "$NOTES" --verify-tag
+            gh release create "$GITHUB_REF_NAME" --draft --title "FlowLabs ${GITHUB_REF_NAME#v}" --notes-file "$NOTES" --verify-tag
           else
-            gh release create "$GITHUB_REF_NAME" --title "FlowLabs ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+            gh release create "$GITHUB_REF_NAME" --draft --title "FlowLabs ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
           fi
 
   build:
@@ -170,7 +174,9 @@ jobs:
           python3 scripts/release_manifest.py "$GITHUB_REF_NAME" assets > latest.json
           cat latest.json
           for attempt in 1 2 3 4 5; do
-            gh release upload "$GITHUB_REF_NAME" latest.json --clobber && exit 0
+            gh release upload "$GITHUB_REF_NAME" latest.json --clobber && break
+            [ "$attempt" -lt 5 ] || exit 1
             sleep $((attempt * 20))
           done
-          exit 1
+      - name: Publish the release
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false --latest

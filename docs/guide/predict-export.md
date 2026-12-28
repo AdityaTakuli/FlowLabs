@@ -42,8 +42,10 @@ needed. Choose the model, then **Export**.
 **Include the training data** puts the dataset in the export too, so `train.py` runs as it is.
 Leave it off when the data is private.
 
-Image models export `model.pt` (TorchScript, needs only PyTorch), `model.onnx` when possible (for
-ONNX Runtime, C++, C#, JavaScript and mobile), `labels.json` and `preprocess.json`.
+Image models export `model.pt2` (needs only PyTorch: `torch.export.load("model.pt2").module()`),
+`model.onnx` when possible (for ONNX Runtime, C++, C#, JavaScript and mobile), `labels.json` and
+`preprocess.json`. Exports made before 0.5.11 have `model.pt` (TorchScript) instead, which PyTorch
+2.16 and later no longer load.
 
 ### Use it from a terminal
 

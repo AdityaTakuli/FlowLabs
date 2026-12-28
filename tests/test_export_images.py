@@ -121,7 +121,7 @@ def test_image_cnn_train_export_predict(ws, tmp_path):
     assert answer["prediction"] in [str(i) for i in range(10)] and answer["image"].startswith("data:image/png")
     built = export.build(ws, project["id"], result["id"], record["id"])
     names = {f["name"] for f in built["files"]}
-    assert {"model.pt", "labels.json", "preprocess.json", "predict.py", "requirements.txt", "MODEL_CARD.md"} <= names
+    assert {"model.pt2", "labels.json", "preprocess.json", "predict.py", "requirements.txt", "MODEL_CARD.md"} <= names
     folder = ws.inside(built["folder"])
     out = _run(["predict.py", str(sample)], folder)
     assert "->" in out and "%" in out

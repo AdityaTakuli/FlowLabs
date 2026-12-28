@@ -449,7 +449,7 @@ export interface UpdateInfo {
   checked: boolean;
   enabled: boolean;
   /** deb, macos and windows install themselves; manual and pip show how. */
-  method: "deb" | "macos" | "windows" | "manual" | "pip";
+  method: "deb" | "tarball" | "macos" | "windows" | "manual" | "pip";
   can_install?: boolean;
   /** The release exists but this system's file is still being built. */
   pending?: boolean;

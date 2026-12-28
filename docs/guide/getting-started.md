@@ -21,6 +21,14 @@ irm https://raw.githubusercontent.com/AdityaTakuli/FlowLabs/main/install.ps1 | i
 It downloads the right file for your computer from the latest release, checks it, and installs it.
 On Ubuntu and Debian it asks for your password, to install with `apt`.
 
+### Updating
+
+FlowLabs updates itself: when a new version is out, an **Update** button appears at the top of the
+app. To update from a terminal instead, run the same command again. It says which version you have
+and installs the newest one, or does nothing when you already have it. On Linux, `flowlabs-app update`
+does the same, and `flowlabs-app update --check` only says whether there is a new version. A Python
+install updates with `flowlabs update`.
+
 To install by hand instead:
 
 | System | Download | Install |

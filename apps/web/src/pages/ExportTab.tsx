@@ -18,7 +18,8 @@ const FILE_INFO: Record<string, string> = {
   "example.csv": "five rows in the expected format",
   "requirements.txt": "packages pinned to the versions used",
   "MODEL_CARD.md": "what the model is and how well it does",
-  "model.pt": "TorchScript network: torch.jit.load, no FlowLabs needed",
+  "model.pt2": "PyTorch network: torch.export.load, no FlowLabs needed",
+  "model.pt": "TorchScript network (exports made before 0.5.11): torch.jit.load",
   "model.onnx": "ONNX network for onnxruntime, C++, C#, JavaScript, mobile",
   "labels.json": "class names in output order",
   "preprocess.json": "image size and normalisation",
@@ -56,7 +57,7 @@ export function ExportTab({ api }: { api: ProjectApi }) {
   };
 
   const python = image
-    ? `import torch, json\nmodel = torch.jit.load("model.pt")\nlabels = json.load(open("labels.json"))\n# python predict.py photo.jpg`
+    ? `import torch, json\nmodel = torch.export.load("model.pt2").module()\nlabels = json.load(open("labels.json"))\n# python predict.py photo.jpg`
     : `import joblib, pandas as pd\n\nmodel = joblib.load("model.joblib")   # keep flowlabs_runtime.py next to it\nrows = pd.read_csv("new_rows.csv")\nmodel.predict(rows)${run.task === "classification" ? "\nmodel.predict_proba(rows)          # one column per class" : ""}`;
   const shell = image
     ? `pip install -r requirements.txt\npython predict.py photo.jpg`
@@ -73,7 +74,7 @@ export function ExportTab({ api }: { api: ProjectApi }) {
           <div className="card-head"><Icon name="package" className="accent-text" /><h3>{record?.label}</h3></div>
           <p className="dim small" style={{ marginBottom: 12 }}>
             {image
-              ? "A TorchScript network (and ONNX when available) with its labels, preprocessing settings, a prediction script and a model card."
+              ? "A PyTorch network (and ONNX when available) with its labels, preprocessing settings, a prediction script and a model card."
               : "A folder that runs on any computer with Python: the whole pipeline (cleaning, transforms, model) in one file, scripts to predict and serve, the training as editable code, and a model card."}
           </p>
           {!image && <div className="field"><Switch on={includeData} onChange={setIncludeData} label="Include the training data (so train.py runs as is)" /></div>}

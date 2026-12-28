@@ -45,6 +45,9 @@ newer). About 200 MB to download.
   keeps them.
 - **Updates are automatic.** When a new version is out, an **Update** button appears at the top of
   the app. Click it, and FlowLabs installs the update and restarts.
+- **To update from a terminal**, run the install command again: it says which version you have and
+  installs the newest one, or nothing when you are up to date. On Linux, `flowlabs-app update` does
+  the same.
 - **Help** is built in: open **Guide** at the top of the app. If FlowLabs will not start, see
   [Troubleshooting](docs/guide/troubleshooting.md).
 
@@ -224,7 +227,7 @@ classify uploaded images.
 | `serve.py` | a standard-library HTTP prediction server |
 | `train.py` | the same training as an editable script |
 | `schema.json`, `example.csv`, `requirements.txt` (pinned), `MODEL_CARD.md` | inputs, sample rows, packages, model card |
-| `model.pt` (TorchScript), `model.onnx`, `labels.json` | image networks |
+| `model.pt2` (torch.export), `model.onnx`, `labels.json` | image networks |
 
 ## How it is built
 

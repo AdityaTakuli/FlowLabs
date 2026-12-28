@@ -1,10 +1,14 @@
 """Updates for the desktop app: find a newer release on GitHub, download it, install it, restart.
 
 * Linux (installed from the .deb, in /opt/flowlabs): the new .deb is installed with ``pkexec apt-get``,
-  which asks for your password in a system dialog, then FlowLabs starts again.
+  which asks for your password in a system dialog (``sudo`` in a terminal), then FlowLabs starts again.
+* Linux (installed from the .tar.gz, in ~/.local/share/flowlabs): the new one is unpacked and its
+  install.sh run, then FlowLabs starts again. No password.
 * macOS: the new FlowLabs.app is copied over the running one from the .dmg, then FlowLabs reopens.
 * Windows: the new installer runs silently and starts FlowLabs again when it is done.
-* Elsewhere (the Linux .tar.gz, a pip install): FlowLabs says there is an update and how to get it.
+* Elsewhere (an unpacked folder, a pip install): FlowLabs says there is an update and how to get it.
+
+``flowlabs update`` (``flowlabs-app update`` for the app) does the same from a terminal.
 
 Downloads come only from this project's GitHub releases over HTTPS, and are checked against the
 SHA-256 digest GitHub publishes for each file when there is one.
@@ -17,9 +21,11 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -55,20 +61,27 @@ def frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
-def install_method() -> str:
-    """How this copy of FlowLabs can update itself: deb, macos, windows, manual or pip."""
+def tarball_home() -> Path:
+    """Where the Linux .tar.gz's install.sh puts FlowLabs."""
+    return Path.home() / ".local" / "share" / "flowlabs"
+
+
+def install_method(terminal: bool = False) -> str:
+    """How this copy of FlowLabs can update itself: deb, tarball, macos, windows, manual or pip.
+
+    ``terminal``: from ``flowlabs-app update``, where sudo can ask for the password."""
     if not frozen():
         return "pip"
     if sys.platform == "darwin":
         return "macos" if app_bundle() is not None else "manual"
     if os.name == "nt":
         return "windows"
-    if (
-        Path(sys.executable).resolve().is_relative_to("/opt/flowlabs")
-        and shutil.which("pkexec")
-        and shutil.which("apt-get")
-    ):
-        return "deb"
+    executable = Path(sys.executable).resolve()
+    if executable.is_relative_to("/opt/flowlabs") and shutil.which("apt-get"):
+        if shutil.which("pkexec") or (terminal and (shutil.which("sudo") or os.geteuid() == 0)):
+            return "deb"
+    if executable.is_relative_to(tarball_home().resolve()):
+        return "tarball"
     return "manual"
 
 
@@ -85,6 +98,9 @@ def asset_pattern(method: str) -> re.Pattern[str] | None:
     if method == "deb":
         arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine, machine)
         return re.compile(rf"^FlowLabs-[\d.]+-linux-{arch}\.deb$")
+    if method == "tarball":
+        arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+        return re.compile(rf"^FlowLabs-[\d.]+-linux-{arch}\.tar\.gz$")
     if method == "macos":
         arch = "arm64" if machine in ("arm64", "aarch64") else "x86_64"
         return re.compile(rf"^FlowLabs-[\d.]+-macos-{arch}\.dmg$")
@@ -127,10 +143,10 @@ class Updater:
         self.lock = threading.Lock()
 
     # --------------------------------------------------------------------------------- check
-    def check(self, force: bool = False) -> dict[str, Any]:
+    def check(self, force: bool = False, terminal: bool = False) -> dict[str, Any]:
         if self.cached is not None and not force and time.time() - self.checked_at < CHECK_EVERY_S:
             return self.cached
-        method = install_method()
+        method = install_method(terminal)
         info: dict[str, Any] = {"current": __version__, "method": method, "available": False, "checked": True}
         try:
             release = latest_release(self.fetch)
@@ -147,7 +163,7 @@ class Updater:
         info.update(latest=latest.lstrip("vV"), available=bool(latest) and newer(latest), notes=str(release.get("body") or ""),
                     page=str(release.get("html_url") or f"https://github.com/{REPO}/releases/latest"),
                     published=release.get("published_at"), asset=asset)  # fmt: skip
-        if info["available"] and method in ("deb", "macos", "windows") and asset is None:
+        if info["available"] and method in ("deb", "tarball", "macos", "windows") and asset is None:
             # the release exists but this system's file is not uploaded yet (it is still being built):
             # say nothing until it is, so the update can install itself
             info.update(available=False, pending=True)
@@ -214,17 +230,32 @@ class Updater:
         return target
 
 
-def apply(method: str, path: Path) -> None:
-    """Install the downloaded file. The restart happens after this returns."""
+def apply(method: str, path: Path, terminal: bool = False) -> None:
+    """Install the downloaded file. The restart happens after this returns.
+
+    ``terminal``: from ``flowlabs update``: sudo asks for the password and the output shows."""
     if method == "deb":
-        result = subprocess.run(["pkexec", "apt-get", "install", "-y", "--allow-downgrades", str(path)],  # noqa: S603, S607
-                                capture_output=True, text=True)  # fmt: skip
+        admin = [] if os.geteuid() == 0 else ["sudo"] if terminal else ["pkexec"]
+        result = subprocess.run([*admin, "apt-get", "install", "-y", "--allow-downgrades", str(path)],  # noqa: S603
+                                capture_output=not terminal, text=True)  # fmt: skip
         if result.returncode != 0:
             reason = (
                 "you cancelled the password prompt"
-                if result.returncode in (126, 127)
-                else (result.stderr.strip().splitlines() or ["apt-get failed"])[-1]
+                if result.returncode in (126, 127) and not terminal
+                else (str(result.stderr or "").strip().splitlines() or ["apt-get failed"])[-1]
             )
+            raise RuntimeError(f"the update was not installed: {reason}")
+    elif method == "tarball":
+        folder = Path(tempfile.mkdtemp(prefix="flowlabs-update-"))
+        try:
+            with tarfile.open(path) as archive:
+                archive.extractall(folder, filter="data")
+            result = subprocess.run(["sh", str(folder / "FlowLabs" / "install.sh")],  # noqa: S603, S607
+                                    capture_output=True, text=True)  # fmt: skip
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        if result.returncode != 0:
+            reason = (result.stderr.strip().splitlines() or ["install.sh failed"])[-1]
             raise RuntimeError(f"the update was not installed: {reason}")
     elif method == "macos":
         bundle = app_bundle()
@@ -261,10 +292,7 @@ def _macos_swap_after_exit(bundle: Path, dmg: Path) -> None:
 
 def restart_command(method: str) -> list[str] | None:
     """What to run to start FlowLabs again once this process has gone (None: the installer does it)."""
-    if method == "deb":
-        return [
-            "/bin/sh",
-            "-c",
-            f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.3; done; exec /opt/flowlabs/flowlabs",
-        ]
+    if method in ("deb", "tarball"):
+        program = "/opt/flowlabs/flowlabs" if method == "deb" else str(tarball_home() / "flowlabs")
+        return ["/bin/sh", "-c", f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.3; done; exec {shlex.quote(program)}"]
     return None
