@@ -176,6 +176,7 @@ def test_install_sh_names_a_version_that_does_not_exist(site):
 # and PowerShell 7 report them differently).
 POWERSHELLS = [shell for shell in ("pwsh", "powershell") if shutil.which(shell)]
 WRAP = r"""
+$ErrorActionPreference = "Stop"  # any error fails the run, with its whole message
 function Invoke-WebRequest {
     param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec = 60)
     Add-Content -Path $env:REQUESTS_LOG -Value $Uri

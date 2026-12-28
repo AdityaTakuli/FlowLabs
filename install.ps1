@@ -36,6 +36,18 @@ function Invoke-FlowLabsDownload($Uri, $OutFile) {
     }
 }
 
+# SHA-256 with .NET rather than Get-FileHash, which Windows PowerShell cannot load when it was started
+# from PowerShell 7 (it then looks for its modules in PowerShell 7's folders).
+function Get-FlowLabsSha256($Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace "-", "").ToLower()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Read-FlowLabsJson($Uri) {
     # GitHub serves release files as application/octet-stream, so decode and parse it ourselves
     $response = Invoke-FlowLabsDownload $Uri
@@ -115,7 +127,7 @@ function Install-FlowLabs {
     Write-Host "Downloading FlowLabs $($manifest.version) ($([math]::Round($asset.size / 1MB)) MB)..."
     try { Invoke-FlowLabsDownload $asset.url $file | Out-Null }
     catch { throw "The download kept failing. Check your internet connection and run the command again." }
-    $hash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLower()
+    $hash = Get-FlowLabsSha256 $file
     if ($hash -ne $asset.sha256) {
         Remove-Item $file -ErrorAction SilentlyContinue
         throw "The download does not match the release's checksum. Nothing was installed."
