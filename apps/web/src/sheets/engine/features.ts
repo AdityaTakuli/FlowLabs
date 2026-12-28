@@ -108,8 +108,10 @@ export function rowsPassing(wb: Workbook, sheet: Sheet, except?: number): Set<nu
     }
     nums.set(col, list);
   }
+  // the filtered table's totals row is never filtered out
+  const totals = new Set(sheet.tables.filter((t) => t.totals && t.area.r1 === f.area.r1 && t.area.c1 === f.area.c1).map((t) => t.area.r2));
   for (let r = f.area.r1 + 1; r <= f.area.r2; r++)
-    if (columns.every(([c, spec]) => passes(spec, wb.value(sheet, r, Number(c)), text(wb, sheet, r, Number(c)), nums.get(Number(c)) ?? [])))
+    if (totals.has(r) || columns.every(([c, spec]) => passes(spec, wb.value(sheet, r, Number(c)), text(wb, sheet, r, Number(c)), nums.get(Number(c)) ?? [])))
       out.add(r);
   return out;
 }

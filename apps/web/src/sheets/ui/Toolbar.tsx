@@ -5,6 +5,7 @@ import { key, MAX_COLS, MAX_ROWS } from "../engine/address";
 import type { PasteMode } from "../engine/fill";
 import { BUILTIN_FORMATS, changeDecimals } from "../engine/format";
 import { sparklineAt } from "../engine/sparklines";
+import { clearOutline, groupLines, ungroupLines } from "../engine/outline";
 import type { Sheet, Style, Workbook } from "../engine/workbook";
 import { applyBorders, applyStyle, shiftSelection, toggleStyle, type BorderKind } from "./commands";
 import type { DialogState } from "./dialogs";
@@ -259,6 +260,22 @@ export function Toolbar({
                 return <button onClick={() => { onData({ kind: "sparklines", edit: at ? { group: at.group, row: sel.active.row, col: sel.active.col } : undefined }); close(); }}>{at ? "Edit sparklines…" : "Sparklines…"}</button>;
               })()}
               <button onClick={() => { onData({ kind: "slicer" }); close(); }}>Slicer…</button>
+              <button onClick={() => { onData({ kind: "picture" }); close(); }}>Picture…</button>
+              <div className="sheet-pop-sep" />
+              {(() => {
+                const a = sel.ranges[sel.ranges.length - 1]!;
+                const both = (fn: typeof groupLines, axis: "rows" | "cols") => () => { run(() => fn(wb, sheet, axis, axis === "rows" ? a.r1 : a.c1, axis === "rows" ? a.r2 : a.c2)); close(); };
+                return (
+                  <>
+                    <button onClick={both(groupLines, "rows")}>Group rows <kbd>Shift Alt →</kbd></button>
+                    <button onClick={both(groupLines, "cols")}>Group columns</button>
+                    {sheet.rowLevels.size > 0 && <button onClick={both(ungroupLines, "rows")}>Ungroup rows <kbd>Shift Alt ←</kbd></button>}
+                    {sheet.colLevels.size > 0 && <button onClick={both(ungroupLines, "cols")}>Ungroup columns</button>}
+                    {(sheet.rowLevels.size > 0 || sheet.colLevels.size > 0) && <button onClick={() => { run(() => { clearOutline(wb, sheet, "rows"); clearOutline(wb, sheet, "cols"); }); close(); }}>Clear outline</button>}
+                  </>
+                );
+              })()}
+              <button onClick={() => { onData({ kind: "goalseek" }); close(); }}>Goal Seek…</button>
               <div className="sheet-pop-sep" />
               <button onClick={() => { onData({ kind: "split" }); close(); }}>Text to columns…</button>
               <button onClick={() => { onData({ kind: "dedupe" }); close(); }}>Remove duplicates…</button>

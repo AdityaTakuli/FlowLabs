@@ -19,10 +19,13 @@ import { FileMenu, Toolbar } from "./Toolbar";
 import { ContextMenu, Dialogs, type DialogState, type MenuState } from "./dialogs";
 import { ChartLayer, DataDialogs, FilterMenu, ListMenu, PivotPanel, type DataDialog } from "./data";
 import { SlicerLayer } from "./slicers";
+import { insertPicture, loadPicture, PictureLayer } from "./pictures";
+import { outlineAt } from "./outline";
+import { groupLines, setCollapsed, showLevel, ungroupLines } from "../engine/outline";
 import { removeSlicer } from "../engine/slicers";
 import { applyBorders, lastFormat } from "./commands";
 import { applyFilter, checkValidation, flashFill, invalidCells, listItems, pivotAt, region, toggleFilter, validationAt } from "../engine/features";
-import { parseInput, type PivotDef } from "../engine/workbook";
+import { freshTableNames, parseInput, renameTableRefs, type PivotDef } from "../engine/workbook";
 import { filterButton } from "./render";
 import { csvSheet, parseCsv, readXlsx, writeCsv, writeXlsx } from "../engine/xlsx";
 
@@ -96,6 +99,8 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
   const [panelClosed, setPanelClosed] = useState<string | null>(null);
   const [chartSelected, setChartSelected] = useState<string | null>(null);
   const [slicerSelected, setSlicerSelected] = useState<string | null>(null);
+  const [pictureSelected, setPictureSelected] = useState<string | null>(null);
+  const pictureInput = useRef<HTMLInputElement>(null);
   const [invalid, setInvalid] = useState<{ row: number; col: number }[] | null>(null);
   const [headless, setHeadless] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -610,6 +615,17 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
     }
   };
 
+  /** Put a picture (a file, or pasted) at the active cell. */
+  const addPicture = async (file: Blob, name: string) => {
+    try {
+      const picture = await loadPicture(file);
+      const made = insertPicture(wb, sheet, active, picture, name);
+      setPictureSelected(made.id);
+    } catch (error) {
+      notify((error as Error).message, "error");
+    }
+  };
+
   /** Bring sheets from an .xlsx or .csv file into this workbook. */
   const importFile = async (file: File) => {
     try {
@@ -622,20 +638,8 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
         const uidOf = new Map<number, number>();
         const made: [SheetJSON, Sheet][] = [];
         // a table named like one here is renamed, and formulas and slicers follow
-        const tableNames = new Set(wb.sheets.flatMap((x) => x.tables.map((t) => t.name.toLowerCase())));
-        const tableOf = new Map<string, string>();
-        for (const json of incoming.sheets)
-          for (const t of json.tables ?? []) {
-            let name = t.name;
-            for (let n = 2; tableNames.has(name.toLowerCase()); n++) name = `${t.name}_${n}`;
-            tableNames.add(name.toLowerCase());
-            if (name !== t.name) tableOf.set(t.name.toLowerCase(), name);
-          }
-        const renameTables = (f: string) => {
-          let out = f;
-          for (const [from, to] of tableOf) out = out.replace(new RegExp(`(^|[^A-Za-z0-9_.])${from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\[`, "gi"), (_m, pre: string) => `${pre}${to}[`);
-          return out;
-        };
+        const tableOf = freshTableNames(incoming.sheets.flatMap((json) => json.tables ?? []), new Set(wb.sheets.flatMap((x) => x.tables.map((t) => t.name.toLowerCase()))));
+        const renameTables = (f: string) => renameTableRefs(f, tableOf);
         for (const json of incoming.sheets) {
           let name = json.name;
           let n = 2;
@@ -661,6 +665,11 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
           wb.setSheetProp(sheetMade, "freezeCols", json.freezeCols ?? 0);
           wb.setSheetProp(sheetMade, "hiddenRows", new Set(json.hiddenRows ?? []));
           wb.setSheetProp(sheetMade, "hiddenCols", new Set(json.hiddenCols ?? []));
+          wb.setSheetProp(sheetMade, "rowLevels", new Map(json.rowLevels ?? []));
+          wb.setSheetProp(sheetMade, "colLevels", new Map(json.colLevels ?? []));
+          wb.setSheetProp(sheetMade, "collapsedRows", new Set(json.collapsedRows ?? []));
+          wb.setSheetProp(sheetMade, "collapsedCols", new Set(json.collapsedCols ?? []));
+          wb.setSheetProp(sheetMade, "pictures", json.pictures ?? []);
           wb.setSheetProp(sheetMade, "validations", json.validations ?? []);
           wb.setSheetProp(sheetMade, "conditionals", json.conditionals ?? []);
           wb.setSheetProp(sheetMade, "tables", (json.tables ?? []).map((t) => ({ ...t, name: tableOf.get(t.name.toLowerCase()) ?? t.name })));
@@ -838,16 +847,30 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
     }
 
     // navigation and commands
-    if (chartSelected && (k === "Delete" || k === "Backspace")) {
+    if (chartSelected && sheet.charts.some((x) => x.id === chartSelected) && (k === "Delete" || k === "Backspace")) {
       e.preventDefault();
       wb.transact("Delete chart", () => wb.setSheetProp(sheet, "charts", sheet.charts.filter((c) => c.id !== chartSelected)));
       setChartSelected(null);
       return;
     }
-    if (slicerSelected && (k === "Delete" || k === "Backspace")) {
+    if (slicerSelected && sheet.slicers.some((x) => x.id === slicerSelected) && (k === "Delete" || k === "Backspace")) {
       e.preventDefault();
       run(() => removeSlicer(wb, sheet, slicerSelected));
       setSlicerSelected(null);
+      return;
+    }
+    if (pictureSelected && sheet.pictures.some((x) => x.id === pictureSelected) && (k === "Delete" || k === "Backspace")) {
+      e.preventDefault();
+      wb.transact("Delete picture", () => wb.setSheetProp(sheet, "pictures", sheet.pictures.filter((x) => x.id !== pictureSelected)));
+      setPictureSelected(null);
+      return;
+    }
+    // Shift+Alt+→ groups the selected rows (or columns), Shift+Alt+← ungroups them, as in Excel
+    if (sh && e.altKey && !mod && (k === "ArrowRight" || k === "ArrowLeft")) {
+      e.preventDefault();
+      const a = sel.ranges[sel.ranges.length - 1]!;
+      const cols = fullCols(a) && !fullRows(a);
+      run(() => (k === "ArrowRight" ? groupLines : ungroupLines)(wb, sheet, cols ? "cols" : "rows", cols ? a.c1 : a.r1, cols ? a.c2 : a.r2));
       return;
     }
     if (k === "ArrowDown" && e.altKey) {
@@ -1227,6 +1250,14 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
     if (x > el.clientWidth || y > el.clientHeight) return;
     const l = state.current.layout;
     const h = hit(l, x, y, scroll.current.x, scroll.current.y);
+    // the outline's buttons on the headers
+    const outline = outlineAt(sheet, l, x, y, scroll.current.x, scroll.current.y);
+    if (outline) {
+      if (edit && !commit(null)) return;
+      run(() => (outline.kind === "level" ? showLevel(wb, sheet, outline.axis, outline.level) : setCollapsed(wb, sheet, outline.axis, outline.group, !outline.group.collapsed)));
+      focusGrid();
+      return;
+    }
     const edge = edgeAt(x, y);
     e.currentTarget.setPointerCapture(e.pointerId);
     if (edge) {
@@ -1274,6 +1305,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
     }
     setChartSelected(null);
     setSlicerSelected(null);
+    setPictureSelected(null);
     // a filter button in the header row
     if (sheet.filter && h.row === sheet.filter.area.r1 && h.col >= sheet.filter.area.c1 && h.col <= sheet.filter.area.c2) {
       const b = filterButton(cellRect(l, h.row, h.col, scroll.current.x, scroll.current.y));
@@ -1573,6 +1605,11 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
             e.target.value = "";
             if (f) void importFile(f);
           }} />
+          <input ref={pictureInput} type="file" hidden accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml" aria-label="Picture to insert" onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (f) void addPicture(f, f.name);
+          }} />
           <span className="spacer" />
           {onSaveDataset && (
             <button className="small" onClick={() => {
@@ -1586,7 +1623,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
         </div>
       )}
       {!headless && <Toolbar
-        onData={setData}
+        onData={(d) => (d.kind === "picture" ? pictureInput.current?.click() : setData(d))}
         onFilter={() => run(() => toggleFilter(wb, sheet, sheet.filter ? sheet.filter.area : region(wb, sheet, active.row, active.col)))}
         onFlashFill={() => {
           const n = flashFill(wb, sheet, active.row, active.col);
@@ -1732,6 +1769,9 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
             onPaste={(e) => {
               if (edit) return;
               e.preventDefault();
+              // a picture on the clipboard (a screenshot, say) goes on the sheet as a picture
+              const image = [...e.clipboardData.files].find((f) => f.type.startsWith("image/"));
+              if (image && !e.clipboardData.getData("text/plain")) return void addPicture(image, "Picture");
               pasteData(e.clipboardData.getData("text/plain"), e.clipboardData.getData("text/html"));
             }}
             onCompositionStart={() => {
@@ -1756,8 +1796,9 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
           const box = cellRect(layout, active.row, active.col, scroll.current.x, scroll.current.y);
           return <div className="sheet-note prompt" style={{ left: box.x + 8, top: box.y + box.h + 6 }}>{v.prompt}</div>;
         })()}
-        <ChartLayer wb={wb} sheet={sheet} scrollX={scroll.current.x} scrollY={scroll.current.y} offsetX={HEADER_W} offsetY={HEADER_H} selected={chartSelected} onSelect={(id) => { setChartSelected(id); setSlicerSelected(null); focusGrid(); }} onEdit={(c) => setData({ kind: "chart", chart: c })} />
-        <SlicerLayer wb={wb} sheet={sheet} scrollX={scroll.current.x} scrollY={scroll.current.y} offsetX={HEADER_W} offsetY={HEADER_H} selected={slicerSelected} onSelect={(id) => { setSlicerSelected(id); setChartSelected(null); focusGrid(); }} onEdit={(s) => setData({ kind: "slicer", slicer: s })} run={run} />
+        <ChartLayer wb={wb} sheet={sheet} scrollX={scroll.current.x} scrollY={scroll.current.y} offsetX={HEADER_W} offsetY={HEADER_H} selected={chartSelected} onSelect={(id) => { setChartSelected(id); setSlicerSelected(null); setPictureSelected(null); focusGrid(); }} onEdit={(c) => setData({ kind: "chart", chart: c })} />
+        <PictureLayer wb={wb} sheet={sheet} scrollX={scroll.current.x} scrollY={scroll.current.y} offsetX={HEADER_W} offsetY={HEADER_H} selected={pictureSelected} onSelect={(id) => { setPictureSelected(id); setChartSelected(null); setSlicerSelected(null); focusGrid(); }} />
+        <SlicerLayer wb={wb} sheet={sheet} scrollX={scroll.current.x} scrollY={scroll.current.y} offsetX={HEADER_W} offsetY={HEADER_H} selected={slicerSelected} onSelect={(id) => { setSlicerSelected(id); setChartSelected(null); setPictureSelected(null); focusGrid(); }} onEdit={(s) => setData({ kind: "slicer", slicer: s })} run={run} />
       </div>
       {(() => {
         const p = pivotAt(sheet, active.row, active.col);

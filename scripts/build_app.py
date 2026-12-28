@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -202,10 +203,19 @@ def package_macos() -> Path:
     target = archive_name(".dmg")
     target.unlink(missing_ok=True)
     if shutil.which("hdiutil"):
-        run(
-            ["hdiutil", "create", "-volname", "FlowLabs", "-srcfolder", str(app), "-ov", "-format", "UDZO", str(target)]
-        )
-        return target
+        # hdiutil sometimes fails with "Resource busy" while macOS still looks at the new app
+        # (Spotlight, XProtect): wait and try again rather than fail the release
+        command = ["hdiutil", "create", "-volname", "FlowLabs", "-srcfolder", str(app), "-ov", "-format", "UDZO"]
+        for attempt in range(1, 6):
+            try:
+                run([*command, str(target)])
+                return target
+            except subprocess.CalledProcessError:
+                if attempt == 5:
+                    raise
+                print(f"hdiutil failed (attempt {attempt} of 5), trying again", flush=True)
+                target.unlink(missing_ok=True)
+                time.sleep(attempt * 10)
     fallback = archive_name(".zip")
     run(["ditto", "-c", "-k", "--keepParent", str(app), str(fallback)])
     return fallback

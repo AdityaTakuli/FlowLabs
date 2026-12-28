@@ -51,6 +51,14 @@ export function SlicerLayer({ wb, sheet, scrollX, scrollY, offsetX, offsetY, sel
               if (!moving || moving.id !== s.id) return;
               setLive({ id: s.id, ...dragBox(moving, e, 120, 90) });
             }}
+            onDoubleClick={(e) => {
+              // on the box, not its header: the box holds the pointer while it is pressed
+              const head = e.currentTarget.querySelector(".slicer-head")?.getBoundingClientRect();
+              if (head && e.clientY <= head.bottom && !(e.target as HTMLElement).closest(".slicer-tool")) {
+                e.stopPropagation();
+                onEdit(s);
+              }
+            }}
             onPointerUp={(e) => {
               // where the pointer let go (the last move may not have been drawn yet)
               const end = moving && moving.id === s.id ? dragBox(moving, e, 120, 90) : null;
@@ -59,7 +67,7 @@ export function SlicerLayer({ wb, sheet, scrollX, scrollY, offsetX, offsetY, sel
               setLive(null);
             }}
           >
-            <div className="slicer-head" onDoubleClick={(e) => { e.stopPropagation(); onEdit(s); }} title="Drag to move. Double-click for settings.">
+            <div className="slicer-head" title="Drag to move. Double-click for settings.">
               <span className="slicer-caption">{s.caption}</span>
               <button className={`slicer-tool ghost icon-only small ${s.multi ? "on" : ""}`} title="Multi-Select: clicks add or take away items" aria-label="Multi-Select" aria-pressed={Boolean(s.multi)} onClick={() => run(() => updateSlicer(wb, sheet, { ...s, multi: !s.multi }))}>
                 <Icon name="check" size={13} />
@@ -78,7 +86,7 @@ export function SlicerLayer({ wb, sheet, scrollX, scrollY, offsetX, offsetY, sel
                     className={`slicer-item ${item.selected && result.filtered ? "on" : ""} ${item.empty ? "empty" : ""}`}
                     aria-pressed={item.selected}
                     title={item.empty ? `${item.label}: no rows, with the other filters` : item.label}
-                    onClick={(e) => run(() => selectSlicer(wb, s, nextSelection(result.items, item.text, Boolean(s.multi) || e.ctrlKey || e.metaKey, result.filtered)))}
+                    onClick={(e) => run(() => selectSlicer(wb, s, nextSelection(result.all, result.keep, item.text, Boolean(s.multi) || e.ctrlKey || e.metaKey)))}
                   >
                     {item.label}
                   </button>

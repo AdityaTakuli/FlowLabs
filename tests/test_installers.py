@@ -277,3 +277,23 @@ def test_install_ps1_updates_or_says_it_is_up_to_date(shell, site, served, tmp_p
     assert done.returncode == 0, done.stdout + done.stderr
     assert "FlowLabs 9.9.8 is installed and up to date." in done.stdout and "Downloading" not in done.stdout
     assert not any(r.endswith(".exe") for r in requests)
+
+
+def test_the_mac_disk_image_is_retried_when_hdiutil_is_busy(tmp_path, monkeypatch):
+    """hdiutil sometimes says "Resource busy" on CI's Macs (v0.5.12's Intel build failed on it)."""
+    import build_app
+
+    (tmp_path / "FlowLabs.app").mkdir()
+    monkeypatch.setattr(build_app, "DIST", tmp_path)
+    monkeypatch.setattr(build_app.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(build_app.time, "sleep", lambda seconds: None)
+    calls: list[list[str]] = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if len(calls) < 3:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(build_app, "run", run)
+    assert build_app.package_macos().suffix == ".dmg"
+    assert len(calls) == 3 and calls[0][:2] == ["hdiutil", "create"]

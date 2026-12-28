@@ -59,18 +59,23 @@ export interface SlicerItem {
   empty: boolean;
 }
 
+/** The area a table's filter covers: its header and rows, not its totals row. */
+export function tableFilterArea(t: TableDef): Area {
+  return { ...t.area, r2: t.area.r2 - (t.totals ? 1 : 0) };
+}
+
+/** Whether the sheet's AutoFilter is this table's (a sheet has one). */
+const ownsFilter = (sheet: Sheet, t: TableDef) => Boolean(sheet.filter && sheet.filter.area.r1 === t.area.r1 && sheet.filter.area.c1 === t.area.c1);
+
 /** The values a slicer kept (null: all of them). */
-function kept(target: SlicerTarget): string[] | null {
-  if (target.kind === "table") {
-    const f = target.sheet.filter;
-    const ours = f && f.area.r1 === target.table.area.r1 && f.area.c1 === target.table.area.c1;
-    return (ours && f.columns[target.col]?.values) || null;
-  }
+export function kept(target: SlicerTarget): string[] | null {
+  if (target.kind === "table") return (ownsFilter(target.sheet, target.table) && target.sheet.filter!.columns[target.col]?.values) || null;
   return target.pivot.sliced?.find((x) => x.col === target.col)?.values ?? null;
 }
 
-/** A slicer's buttons, in order, and whether it filters anything. */
-export function slicerItems(wb: Workbook, s: SlicerDef): { items: SlicerItem[]; filtered: boolean; target: SlicerTarget } | string {
+/** A slicer's buttons, in order, and whether it filters anything. `all` is every value (with those
+ * hidden as having no data), and `keep` what it keeps (null: everything). */
+export function slicerItems(wb: Workbook, s: SlicerDef): { items: SlicerItem[]; filtered: boolean; target: SlicerTarget; all: string[]; keep: string[] | null } | string {
   const target = slicerTarget(wb, s);
   if (typeof target === "string") return target;
   const sheet = target.kind === "table" ? target.sheet : target.src;
@@ -78,9 +83,7 @@ export function slicerItems(wb: Workbook, s: SlicerDef): { items: SlicerItem[]; 
   // the rows the other filters leave: an item none of them has is "empty"
   let others: (r: number) => boolean;
   if (target.kind === "table") {
-    const f = target.sheet.filter;
-    const ours = f && f.area.r1 === target.table.area.r1 && f.area.c1 === target.table.area.c1;
-    const pass = ours ? rowsPassing(wb, target.sheet, target.col) : null;
+    const pass = ownsFilter(target.sheet, target.table) ? rowsPassing(wb, target.sheet, target.col) : null;
     others = (r) => !pass || pass.has(r);
   } else {
     const p = target.pivot;
@@ -106,22 +109,25 @@ export function slicerItems(wb: Workbook, s: SlicerDef): { items: SlicerItem[]; 
     const c = compareValues(a.value, b.value);
     return desc ? -c : c;
   });
+  const all = items.map((x) => x.text);
   if (s.hideEmpty) items = items.filter((x) => !x.empty);
   return {
     items: items.map((x) => ({ text: x.text, label: x.text === "" ? "(blank)" : x.text, selected: !keep || keep.includes(x.text), empty: x.empty })),
     filtered: Boolean(keep),
     target,
+    all,
+    keep,
   };
 }
 
-/** What a click on an item keeps (null: everything). One click keeps just that item; with Ctrl or
- * Multi-Select on, it toggles the item, and the last selected item can't be turned off. */
-export function nextSelection(items: SlicerItem[], clicked: string, additive: boolean, filtered: boolean): string[] | null {
-  const all = items.map((x) => x.text);
+/** What a click on an item keeps (null: everything), from every value (`all`) and what is kept now
+ * (`keep`, null: everything). One click keeps just that item; with Ctrl or Multi-Select on, it
+ * toggles the item, and the last one kept can't be turned off. */
+export function nextSelection(all: string[], keep: string[] | null, clicked: string, additive: boolean): string[] | null {
   if (!additive) return all.length === 1 ? null : [clicked];
-  const current = filtered ? items.filter((x) => x.selected).map((x) => x.text) : all;
+  const current = keep ?? all;
   const next = current.includes(clicked) ? current.filter((x) => x !== clicked) : [...current, clicked];
-  if (!next.length) return filtered ? current : null;
+  if (!next.length) return keep;
   return all.every((x) => next.includes(x)) ? null : next;
 }
 
@@ -133,9 +139,14 @@ export function selectSlicer(wb: Workbook, s: SlicerDef, values: string[] | null
     if (target.kind === "table") {
       const { sheet, table } = target;
       const f = sheet.filter;
-      // the table's filter (a sheet has one AutoFilter: the table takes it over)
-      if (!f || f.area.r1 !== table.area.r1 || f.area.c1 !== table.area.c1 || f.area.r2 !== table.area.r2 || f.area.c2 !== table.area.c2)
-        wb.setSheetProp(sheet, "filter", { area: table.area, columns: f && f.area.r1 === table.area.r1 && f.area.c1 === table.area.c1 ? f.columns : {} });
+      const area = tableFilterArea(table);
+      // a sheet has one AutoFilter: the table takes it over, unless another range's filter is on
+      if (f && !ownsFilter(sheet, table) && Object.values(f.columns).some((spec) => spec.values || spec.cond || spec.top || spec.color)) {
+        const other = sheet.tables.find((t) => ownsFilter(sheet, t));
+        throw new Error(`${other ? `The table ${other.name}` : "Another range on this sheet"} is filtered, and a sheet has one filter at a time. Clear that filter first, or move one of the tables to its own sheet.`);
+      }
+      if (!f || !ownsFilter(sheet, table) || f.area.r2 !== area.r2 || f.area.c2 !== area.c2)
+        wb.setSheetProp(sheet, "filter", { area, columns: ownsFilter(sheet, table) ? f!.columns : {} });
       setColumnFilter(wb, sheet, target.col, values ? { values } : null);
     } else {
       const sliced = (target.pivot.sliced ?? []).filter((x) => x.col !== target.col);

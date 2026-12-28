@@ -6,9 +6,11 @@ import { key } from "./address";
 import { applyFilter, buildPivot, chartData, chartSource, createTable, toggleFilter, uid } from "./features";
 import { insertSlicers, selectSlicer, slicerItems } from "./slicers";
 import { insertSparklines, makeSparklines } from "./sparklines";
+import { groupLines, outlineGroups, setCollapsed } from "./outline";
+import { dataUrlBytes } from "./xlsxPictures";
 import { csvWorkbook, parseCsv, readXlsx, writeCsv, writeXlsx } from "./xlsx";
 import { parseChartRef } from "./xlsxCharts";
-import { unzip } from "./zip";
+import { unzip, zip } from "./zip";
 import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, Workbook, type ChartDef, type PivotDef, type Sheet, type SparklineGroup } from "./workbook";
 
 const fixture = (name: string) => new Uint8Array(readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))));
@@ -377,5 +379,126 @@ describe("slicers in .xlsx", () => {
     const table = createTable(t, s2, { r1: 0, c1: 0, r2: 3, c2: 1 }, true);
     t.transact("totals", () => t.setSheetProp(s2, "tables", [{ ...table, totals: true }]));
     expect(text(await unzip(await writeXlsx(t)), "xl/tables/table1.xml")).toContain('<autoFilter ref="A1:B3">');
+  });
+});
+
+describe("filters in Excel files", () => {
+  it("keeps rows hidden by hand or by filters it can't read, and skips date filters", async () => {
+    const row = (r: number, region: string, date: number, hidden = false) => `<row r="${r}"${hidden ? ' hidden="1"' : ""}><c r="A${r}" t="inlineStr"><is><t>${region}</t></is></c><c r="B${r}"><v>${date}</v></c></row>`;
+    const sheetXml = `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${row(1, "Region", 0)}${row(2, "East", 45292)}${row(3, "West", 45293, true)}${row(4, "East", 45294, true)}${row(5, "North", 45658)}</sheetData>` +
+      `<autoFilter ref="A1:B5"><filterColumn colId="0"><filters><filter val="East"/><filter val="North"/></filters></filterColumn><filterColumn colId="1"><filters><dateGroupItem year="2024" dateTimeGrouping="year"/></filters></filterColumn></autoFilter></worksheet>`;
+    const bytes = await zip([
+      ["xl/workbook.xml", '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>'],
+      ["xl/_rels/workbook.xml.rels", '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'],
+      ["xl/worksheets/sheet1.xml", sheetXml],
+    ]);
+    const s = (await readXlsx(bytes)).sheets[0]!;
+    // the list of regions is read; the year filter is not (it would have kept nothing)
+    expect(s.filter!.columns).toEqual({ 0: { values: ["East", "North"] } });
+    // row 3 (West) fails the list: the filter's. Row 4 (East) passes it: hidden some other way
+    expect(s.filterHidden).toEqual([2]);
+    expect(s.hiddenRows).toEqual([3]);
+  });
+
+  it("decides by the results the file keeps for formulas, and leaves a row it can't tell hidden", async () => {
+    const f = (r: number, formula: string, v: string | null, t = "str") => `<c r="A${r}"${v !== null ? ` t="${t}"` : ""}><f>${formula}</f>${v !== null ? `<v>${v}</v>` : ""}</c>`;
+    const sheetXml = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><outlinePr summaryBelow="0"/></sheetPr><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Region</t></is></c></row>` +
+      `<row r="2" hidden="1">${f(2, '"W"&amp;"est"', "West")}</row><row r="3" hidden="1">${f(3, '"E"&amp;"ast"', "East")}</row><row r="4" hidden="1">${f(4, "1/0", "#DIV/0!", "e")}</row><row r="5" hidden="1">${f(5, "NOW()", null)}</row>` +
+      `<row r="6" collapsed="1"/><row r="7" outlineLevel="1" hidden="1"/><row r="8" outlineLevel="1" hidden="1"/></sheetData>` +
+      `<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><filter val="East"/></filters></filterColumn></autoFilter></worksheet>`;
+    const bytes = await zip([
+      ["xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>'],
+      ["xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'],
+      ["xl/worksheets/sheet1.xml", sheetXml],
+    ]);
+    const s = (await readXlsx(bytes)).sheets[0]!;
+    // West and #DIV/0! fail the list; East passes (hidden by hand); NOW() has no result to go by
+    expect(s.filterHidden).toEqual([1, 3]);
+    expect(s.hiddenRows).toEqual([2, 4, 6, 7]);
+    // the summary row was above its group (row 6 for rows 7-8): FlowLabs keeps it below (row 9)
+    const wb = Workbook.fromJSON({ ...(await readXlsx(bytes)) });
+    expect(outlineGroups(wb.sheets[0]!, "rows")).toEqual([{ start: 6, end: 7, level: 1, summary: 8, collapsed: true }]);
+  });
+
+  it("anchors pictures past filtered rows, and keeps WebP pictures", async () => {
+    const wb = new Workbook();
+    const sheet = wb.sheets[0]!;
+    wb.transact("set", () => ["H", "a", "b", "c"].forEach((v, i) => wb.setInput(sheet, i, 0, v)));
+    toggleFilter(wb, sheet, { r1: 0, c1: 0, r2: 3, c2: 0 });
+    wb.transact("f", () => wb.setSheetProp(sheet, "filter", { ...sheet.filter!, columns: { 0: { values: ["c"] } } }));
+    applyFilter(wb, sheet);
+    // rows 2 and 3 are filtered out: row 5 starts 2 rows (48 pixels) down
+    const webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
+    wb.transact("pic", () => wb.setSheetProp(sheet, "pictures", [{ id: "p", src: webp, name: "W", x: 0, y: 2 * DEFAULT_ROW_HEIGHT, w: 20, h: 20 }]));
+    const bytes = await writeXlsx(wb);
+    const drawing = text(await unzip(bytes), "xl/drawings/drawing1.xml");
+    expect(drawing).toContain("<xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row>");
+    expect(text(await unzip(bytes), "[Content_Types].xml")).toContain('<Default Extension="webp" ContentType="image/webp"/>');
+    const back = Workbook.fromJSON(await readXlsx(bytes)).sheets[0]!;
+    expect(back.pictures.map((p) => [p.src, p.y])).toEqual([[webp, 2 * DEFAULT_ROW_HEIGHT]]);
+  });
+});
+
+describe("pictures and grouped rows in .xlsx", () => {
+  it("reads XlsxWriter's picture and outline (as Excel writes them)", async () => {
+    const wb = Workbook.fromJSON(await readXlsx(fixture("pictures-outline.xlsx")));
+    const sheet = wb.sheets[0]!;
+    expect(outlineGroups(sheet, "rows").map((g) => [g.level, g.start, g.end, g.summary, g.collapsed])).toEqual([
+      [1, 1, 3, 4, false],
+      [1, 5, 5, 6, true],
+      [2, 1, 2, 3, true],
+    ]);
+    expect([...sheet.hiddenRows].sort()).toEqual([1, 2, 5]);
+    expect(outlineGroups(sheet, "cols").map((g) => [g.start, g.end, g.summary, g.collapsed])).toEqual([[1, 2, 3, true]]);
+    expect(sheet.pictures.length).toBe(1);
+    const pic = sheet.pictures[0]!;
+    // at F2 and 4,2 pixels in: A (96) + B and C (hidden) + D (80) + E (96) + 4; its own size, 80×40
+    expect([pic.alt, pic.x, pic.y, pic.w, pic.h]).toEqual(["The orange logo", DEFAULT_COL_WIDTH + 80 + DEFAULT_COL_WIDTH + 4, DEFAULT_ROW_HEIGHT + 2, 80, 40]);
+    expect(pic.src.startsWith("data:image/png;base64,iVBOR")).toBe(true);
+  });
+
+  it("writes them back the same", async () => {
+    const wb = Workbook.fromJSON(await readXlsx(fixture("pictures-outline.xlsx")));
+    const bytes = await writeXlsx(wb);
+    const back = Workbook.fromJSON(await readXlsx(bytes)).sheets[0]!;
+    const sheet = wb.sheets[0]!;
+    expect(outlineGroups(back, "rows")).toEqual(outlineGroups(sheet, "rows"));
+    expect(outlineGroups(back, "cols")).toEqual(outlineGroups(sheet, "cols"));
+    expect([...back.hiddenRows].sort()).toEqual([...sheet.hiddenRows].sort());
+    expect(strip(back.pictures).map((p) => ({ ...p, x: Math.round(p.x), y: Math.round(p.y) }))).toEqual(strip(sheet.pictures));
+    const files = await unzip(bytes);
+    const xml = text(files, "xl/worksheets/sheet1.xml");
+    expect(xml).toContain('outlineLevelRow="2" outlineLevelCol="1"');
+    expect(xml).toMatch(/<row r="4"[^>]* outlineLevel="1" collapsed="1">/);
+    expect(xml).toMatch(/<col min="4" max="4"[^>]* collapsed="1"\/>/);
+    expect([...files.keys()].filter((f) => f.startsWith("xl/media/"))).toEqual(["xl/media/image1.png"]);
+    expect(text(files, "[Content_Types].xml")).toContain('<Default Extension="png" ContentType="image/png"/>');
+    const drawing = text(files, "xl/drawings/drawing1.xml");
+    expect(drawing).toContain('<a:blip r:embed="rIdI1"/>');
+    expect(drawing).toContain('descr="The orange logo"');
+    expect(text(files, "xl/drawings/_rels/drawing1.xml.rels")).toContain('Target="../media/image1.png"');
+  });
+
+  it("writes pictures and groups made in FlowLabs, next to a chart", async () => {
+    const wb = new Workbook();
+    const sheet = wb.sheets[0]!;
+    wb.transact("set", () => [[1, 2], [3, 4], [5, 6]].forEach((r, i) => r.forEach((v, j) => wb.setInput(sheet, i, j, String(v)))));
+    groupLines(wb, sheet, "rows", 0, 1);
+    setCollapsed(wb, sheet, "rows", outlineGroups(sheet, "rows")[0]!, true);
+    const gif = "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs=";
+    wb.transact("pic", () => wb.setSheetProp(sheet, "pictures", [{ id: "p", src: gif, name: "Dot", x: 300, y: 48, w: 30, h: 30 }]));
+    wb.transact("chart", () => wb.setSheetProp(sheet, "charts", [{ id: "c", kind: "column", data: { r1: 0, r2: 2, c1: 0, c2: 1 }, title: "T", x: 0, y: 100, w: 300, h: 200, legend: true } as ChartDef]));
+    const bytes = await writeXlsx(wb);
+    const back = Workbook.fromJSON(await readXlsx(bytes)).sheets[0]!;
+    expect(back.pictures.map((p) => [p.name, p.src, Math.round(p.x), Math.round(p.y), Math.round(p.w), Math.round(p.h)])).toEqual([["Dot", gif, 300, 48, 30, 30]]);
+    expect(back.charts.length).toBe(1);
+    expect(outlineGroups(back, "rows")).toEqual([{ start: 0, end: 1, level: 1, summary: 2, collapsed: true }]);
+    expect([...back.hiddenRows].sort()).toEqual([0, 1]);
+    // the chart and the picture share one drawing, with an id each
+    const files = await unzip(bytes);
+    const rels = text(files, "xl/drawings/_rels/drawing1.xml.rels");
+    expect(rels).toContain("relationships/chart");
+    expect(rels).toContain("relationships/image");
+    expect(dataUrlBytes(gif)!.bytes.length).toBe(files.get("xl/media/image1.gif")!.length);
   });
 });

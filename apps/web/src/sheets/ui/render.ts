@@ -5,7 +5,9 @@ import { isError } from "../engine/values";
 import type { BorderEdge, Sheet, Sparkline, SparklineGroup, Style, Workbook } from "../engine/workbook";
 import { conditionalLooks, TABLE_STYLES, validationAt, type CondLook } from "../engine/features";
 import { sparklineIndex, sparklineScale, sparklineShape, sparklineValues } from "../engine/sparklines";
+import { outlineGroups } from "../engine/outline";
 import { cellRect, HEADER_H, HEADER_W, type Layout } from "./layout";
+import { BTN, colButton, colLineY, levelButtons, rowButton, rowLineX } from "./outline";
 
 export interface Theme {
   bg: string;
@@ -750,6 +752,26 @@ export function draw(
   const fullRow = (r: number) => sel.ranges.some((a) => a.c1 === 0 && a.c2 >= 16_383 && r >= a.r1 && r <= a.r2);
   ctx.font = `${(11.5 * zoom).toFixed(1)}px ${FONT}`;
   ctx.textAlign = "center";
+  // the outline's groups (Data → Group), drawn on the headers
+  const rowGroups = sheet.rowLevels.size ? outlineGroups(sheet, "rows") : [];
+  const colGroups = sheet.colLevels.size ? outlineGroups(sheet, "cols") : [];
+  const outlineButton = (b: { x: number; y: number; w: number; h: number }, collapsed: boolean) => {
+    ctx.fillStyle = theme.bg;
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.strokeStyle = theme.headerText;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(Math.round(b.x) + 0.5, Math.round(b.y) + 0.5, b.w - 1, b.h - 1);
+    const cx = Math.round(b.x + b.w / 2) + 0.5;
+    const cy = Math.round(b.y + b.h / 2) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(cx - 2.5, cy);
+    ctx.lineTo(cx + 2.5, cy);
+    if (collapsed) {
+      ctx.moveTo(cx, cy - 2.5);
+      ctx.lineTo(cx, cy + 2.5);
+    }
+    ctx.stroke();
+  };
   // column headers
   ctx.fillStyle = theme.header;
   ctx.fillRect(0, 0, width, hh);
@@ -770,6 +792,14 @@ export function draw(
       ctx.fillText(colName(c), box.x + box.w / 2, hh / 2 + 1);
       ctx.fillStyle = theme.grid;
       ctx.fillRect(Math.round(box.x + box.w), 4, 1, hh - 8);
+      for (const g of colGroups) {
+        if (!g.collapsed && c >= g.start && c <= g.end) {
+          ctx.fillStyle = theme.headerText;
+          ctx.fillRect(box.x, colLineY(g.level), c === g.end ? box.w - 1 : box.w, 1);
+          if (c === g.end) ctx.fillRect(box.x + box.w - 1, colLineY(g.level), 1, 4);
+        }
+        if (g.summary === c) outlineButton(colButton(box, g.level), g.collapsed);
+      }
     }
     ctx.restore();
   };
@@ -792,9 +822,18 @@ export function draw(
         ctx.fillRect(0, box.y, hw, box.h);
       }
       ctx.fillStyle = rowSelected(r) ? theme.headerActiveText : theme.headerText;
-      ctx.fillText(String(r + 1), hw / 2, box.y + box.h / 2 + 1);
+      ctx.fillText(String(r + 1), (rowGroups.length ? hw + 8 : hw) / 2, box.y + box.h / 2 + 1);
       ctx.fillStyle = theme.grid;
       ctx.fillRect(4, Math.round(box.y + box.h), hw - 8, 1);
+      for (const g of rowGroups) {
+        if (!g.collapsed && r >= g.start && r <= g.end) {
+          ctx.fillStyle = theme.headerText;
+          const x = Math.round(rowLineX(g.level));
+          ctx.fillRect(x, box.y, 1, r === g.end ? box.h - 1 : box.h);
+          if (r === g.end) ctx.fillRect(x, box.y + box.h - 1, 4, 1);
+        }
+        if (g.summary === r) outlineButton(rowButton(box, g.level), g.collapsed);
+      }
     }
     ctx.restore();
   };
@@ -812,6 +851,20 @@ export function draw(
   ctx.lineTo(hw - 6, hh - 6);
   ctx.lineTo(hw - 12, hh - 6);
   ctx.fill();
+  // the outline's level buttons: 1 shows the least, the last shows everything
+  const levels = rowGroups.length || colGroups.length ? levelButtons(sheet) : [];
+  if (levels.length) {
+    ctx.font = `600 8px ${FONT}`;
+    for (const l of levels) {
+      ctx.fillStyle = theme.bg;
+      ctx.fillRect(l.box.x, l.box.y, l.box.w, l.box.h);
+      ctx.strokeStyle = theme.headerText;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(Math.round(l.box.x) + 0.5, Math.round(l.box.y) + 0.5, l.box.w - 1, l.box.h - 1);
+      ctx.fillStyle = theme.headerText;
+      ctx.fillText(String(l.level), l.box.x + l.box.w / 2, l.box.y + BTN / 2 + 0.5);
+    }
+  }
   // freeze lines
   if (fr) {
     ctx.fillStyle = theme.frozen;

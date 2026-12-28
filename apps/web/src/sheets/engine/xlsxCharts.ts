@@ -46,7 +46,7 @@ function jsonGrid(json: SheetJSON) {
   const widths = new Map(json.colWidths ?? []);
   const heights = new Map(json.rowHeights ?? []);
   const hiddenCols = new Set(json.hiddenCols ?? []);
-  const hiddenRows = new Set(json.hiddenRows ?? []);
+  const hiddenRows = new Set([...(json.hiddenRows ?? []), ...(json.filterHidden ?? [])]);
   return grid(
     (c) => (hiddenCols.has(c) ? 0 : (widths.get(c) ?? DEFAULT_COL_WIDTH)),
     (r) => (hiddenRows.has(r) ? 0 : (heights.get(r) ?? DEFAULT_ROW_HEIGHT)),
@@ -56,7 +56,7 @@ function jsonGrid(json: SheetJSON) {
 function sheetGrid(sheet: Sheet) {
   return grid(
     (c) => (sheet.hiddenCols.has(c) ? 0 : (sheet.colWidths.get(c) ?? DEFAULT_COL_WIDTH)),
-    (r) => (sheet.hiddenRows.has(r) ? 0 : (sheet.rowHeights.get(r) ?? DEFAULT_ROW_HEIGHT)),
+    (r) => (sheet.hiddenRows.has(r) || sheet.filterHidden.has(r) ? 0 : (sheet.rowHeights.get(r) ?? DEFAULT_ROW_HEIGHT)),
   );
 }
 
@@ -353,8 +353,9 @@ export function chartXml(wb: Workbook, owner: Sheet, chart: ChartDef): string | 
 
 /** A sheet's charts as a drawing part, its relationships and one chart part each. `drawing` and
     `firstChart` number the parts across the workbook. */
-/** The sheet's drawing: its charts, and `more` shapes (its slicers). Null when it has neither. */
-export function writeSheetCharts(wb: Workbook, sheet: Sheet, drawing: number, firstChart: number, more: string[] = []): { files: [string, string][]; charts: string[]; drawingPath: string } | null {
+/** The sheet's drawing: its charts, and `more` shapes (slicers, pictures) with the relationships
+ * they need (`moreRels`). Null when it has none. */
+export function writeSheetCharts(wb: Workbook, sheet: Sheet, drawing: number, firstChart: number, more: string[] = [], moreRels: string[] = []): { files: [string, string][]; charts: string[]; drawingPath: string } | null {
   const anchors: string[] = [];
   const rels: string[] = [];
   const files: [string, string][] = [];
@@ -375,6 +376,7 @@ export function writeSheetCharts(wb: Workbook, sheet: Sheet, drawing: number, fi
     );
   }
   anchors.push(...more);
+  rels.push(...moreRels);
   if (!anchors.length) return null;
   const drawingPath = `xl/drawings/drawing${drawing}.xml`;
   files.push([drawingPath, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${anchors.join("")}</xdr:wsDr>`]);

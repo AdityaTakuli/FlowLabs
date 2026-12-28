@@ -131,6 +131,19 @@ From the **Data** menu:
   shows the same choice. Drag a slicer to move it, drag its corner to resize, double-click its
   header for settings (its header text, buttons side by side, order, hiding values with no data),
   and press **Delete** to remove it, which clears its filter too.
+- **Pictures**: **Data → Picture…** puts a PNG, JPEG, GIF, WebP, BMP or SVG picture at the selected
+  cell, or paste one (a screenshot, say) with **Ctrl+V**. Drag it to move, drag its corner to resize
+  (it keeps its shape), **Delete** to remove. Pictures up to 10 MB; very large ones are scaled down
+  to 2,400 pixels on their longest side.
+- **Group rows and columns** (the outline): select some rows and press **Shift+Alt+→** (or
+  **Data → Group rows**, **Group columns**); **Shift+Alt+←** ungroups. A − button on the row just
+  below the group (the column just right of it) collapses it, + shows it again. Groups go seven
+  levels deep: the numbered buttons in the top-left corner show only level 1, 2 and so on, and the
+  last shows everything. **Data → Clear outline** removes the groups.
+- **Goal Seek** (**Data → Goal Seek…**): the number for one cell that makes a formula give the
+  value you want. Say B4 holds `=-PMT(B3/12,B2,B1)`: set B4 to 500 by changing B3, and Goal Seek
+  finds the rate that makes the payment 500. It shows what it found, and **Keep it** puts it in the
+  cell (**Ctrl+Z** takes it back).
 - **Text to columns** splits a column by commas, tabs, spaces or any character, or by fixed widths.
 - **Remove duplicates** keeps the first of rows that repeat in the columns you choose.
 - **Flash fill** (**Ctrl+E**): type one or two examples next to the data (such as `Lee, Ann` beside
@@ -158,7 +171,8 @@ the values themselves with data bars, colour scales and icon sets. **Manage rule
 **File → Download as Excel** saves an `.xlsx` that Excel, Google Sheets, Numbers and LibreOffice
 open: values, formulas, number formats, fonts, fills, borders, alignment, merged cells, column
 widths, row heights, frozen panes, filters (with the values they keep), tables, data validation,
-conditional formatting, names, charts, sparklines and table slicers. Charts in the file keep their
+conditional formatting, names, charts, sparklines, table slicers, pictures and grouped rows and
+columns. Charts in the file keep their
 place, data and title, and carry their numbers too, so programs that do not recalculate show them.
 PivotTables are saved as the values they show, so their slicers are not saved. **Download this
 sheet as .csv** saves the values as they show.
@@ -173,9 +187,11 @@ takes FlowLabs' style.
 
 Sparklines in an Excel file open as sparklines, with their colours, marked points, axis and scale,
 and slicers on tables open as slicers, with what they keep. A sparkline's date axis is not kept.
+Pictures open where Excel put them (EMF, WMF and TIFF pictures are left out: browsers cannot show
+them), and grouped rows and columns open grouped, collapsed where they were.
 
-Not carried over from Excel files: VBA macros (FlowLabs never runs them), pictures, PivotTables
-(their values come in as cells) and their slicers, and timelines.
+Not carried over from Excel files: VBA macros (FlowLabs never runs them), shapes and text boxes,
+PivotTables (their values come in as cells) and their slicers, and timelines.
 
 ## From a sheet to a model
 
@@ -205,6 +221,7 @@ rows, its last row and the cells you select. See
 | Ctrl+- , Ctrl+Shift+= | Delete, insert rows or columns |
 | Ctrl+;, Ctrl+Shift+; | Today's date, the time now |
 | Alt+= | AutoSum |
+| Shift+Alt+→, Shift+Alt+← | Group, ungroup the selected rows (or columns) |
 | Shift+F3 | Insert a function |
 | Ctrl+F3 | Names |
 | Shift+F10 | The right-click menu |

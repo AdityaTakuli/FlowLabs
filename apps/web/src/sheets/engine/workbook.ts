@@ -90,6 +90,13 @@ export interface Sheet {
   pivots: PivotDef[];
   sparklines: SparklineGroup[];
   slicers: SlicerDef[];
+  pictures: PictureDef[];
+  /** Outline (Data → Group): each grouped row's or column's level, 1 to 7, and the summary rows
+   * and columns (just after a group) whose group is collapsed. */
+  rowLevels: Map<number, number>;
+  colLevels: Map<number, number>;
+  collapsedRows: Set<number>;
+  collapsedCols: Set<number>;
 }
 
 export interface FilterSpec {
@@ -201,6 +208,18 @@ export interface SparklineGroup {
   /** Draw right to left. */
   rtl?: boolean;
 }
+/** A picture floating over the sheet, kept as a data: URL (PNG, JPEG or GIF). */
+export interface PictureDef {
+  id: string;
+  src: string;
+  name: string;
+  /** Alternative text, for screen readers and Excel's alt text. */
+  alt?: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
 /** A slicer: buttons that filter a table or PivotTable by one column's values. */
 export interface SlicerDef {
   id: string;
@@ -248,6 +267,26 @@ export interface DefinedName {
   tree?: Node | ParseError;
 }
 
+/** Formulas that name some tables, with those tables renamed (`Table1[Units]` → `Table1_2[Units]`). */
+export function renameTableRefs(formula: string, renames: Map<string, string>): string {
+  let out = formula;
+  for (const [from, to] of renames)
+    out = out.replace(new RegExp(`(^|[^A-Za-z0-9_.])${from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\[`, "gi"), (_m, pre: string) => `${pre}${to}[`);
+  return out;
+}
+
+/** A unique name for each table in `names` (lower case names already taken, updated as it goes). */
+export function freshTableNames(tables: { name: string }[], taken: Set<string>): Map<string, string> {
+  const renames = new Map<string, string>();
+  for (const t of tables) {
+    let name = t.name;
+    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${t.name}_${n}`;
+    taken.add(name.toLowerCase());
+    if (name !== t.name) renames.set(t.name.toLowerCase(), name);
+  }
+  return renames;
+}
+
 export const DEFAULT_COL_WIDTH = 96;
 export const DEFAULT_ROW_HEIGHT = 24;
 
@@ -263,7 +302,8 @@ function newSheet(uid: number, name: string): Sheet {
   return {
     uid, name, cells: new Map(), colWidths: new Map(), rowHeights: new Map(), hiddenRows: new Set(), hiddenCols: new Set(), freezeRows: 0, freezeCols: 0,
     merges: [], showGrid: true, spills: new Map(), spillOf: new Map(), blocked: new Map(), rows: 0, cols: 0, boundsStale: false,
-    filterHidden: new Set(), tables: [], validations: [], conditionals: [], charts: [], pivots: [], sparklines: [], slicers: [],
+    filterHidden: new Set(), tables: [], validations: [], conditionals: [], charts: [], pivots: [], sparklines: [], slicers: [], pictures: [],
+    rowLevels: new Map(), colLevels: new Map(), collapsedRows: new Set(), collapsedCols: new Set(),
   };
 }
 
@@ -738,6 +778,23 @@ export class Workbook {
       let n = 2;
       while (this.sheetByName(`${sheet.name} (${n})`)) n++;
       copy = this.sheetFromJSON({ ...data, uid: undefined, name: `${sheet.name} (${n})` });
+      // the copy's tables get names of their own (as in Excel), and its formulas and slicers follow;
+      // its PivotTables' slicers point at its own PivotTables
+      const renames = freshTableNames(copy.tables, new Set(this.sheets.flatMap((x) => x.tables.map((t) => t.name.toLowerCase()))));
+      if (renames.size) {
+        copy.tables = copy.tables.map((t) => ({ ...t, name: renames.get(t.name.toLowerCase()) ?? t.name }));
+        for (const cell of copy.cells.values())
+          if (cell.f !== undefined) {
+            const f = renameTableRefs(cell.f, renames);
+            if (f !== cell.f) cell.f = f;
+          }
+        const re = (f: string | undefined) => (f === undefined ? f : renameTableRefs(f, renames));
+        copy.conditionals = copy.conditionals.map((c) => ({ ...c, formula: re(c.formula), a: re(c.a), b: re(c.b) }));
+        copy.validations = copy.validations.map((v) => ({ ...v, source: re(v.source), a: re(v.a), b: re(v.b) }));
+      }
+      copy.slicers = copy.slicers.map((x) =>
+        "table" in x.source ? { ...x, source: { table: renames.get(x.source.table.toLowerCase()) ?? x.source.table } } : x.source.sheet === sheet.uid ? { ...x, source: { ...x.source, sheet: copy.uid } } : x,
+      );
       this.sheets.splice(this.sheets.indexOf(sheet) + 1, 0, copy);
     });
     return copy;
@@ -786,6 +843,28 @@ export class Workbook {
       }
       if (rows) sheet.hiddenRows = nextHidden;
       else sheet.hiddenCols = nextHidden;
+      // outline levels and collapsed groups follow their rows or columns
+      const levels = rows ? sheet.rowLevels : sheet.colLevels;
+      const nextLevels = new Map<number, number>();
+      for (const [i, v] of levels) {
+        const m = moveIndex(i);
+        if (m !== null) nextLevels.set(m, v);
+      }
+      const collapsed = rows ? sheet.collapsedRows : sheet.collapsedCols;
+      const nextCollapsed = new Set<number>();
+      for (const i of collapsed) {
+        const m = moveIndex(i);
+        if (m !== null) nextCollapsed.add(m);
+        // a collapsed group's summary row was deleted: the row after the group is its summary now
+        else if ((nextLevels.get(at - 1) ?? 0) > 0) nextCollapsed.add(at);
+      }
+      if (rows) {
+        sheet.rowLevels = nextLevels;
+        sheet.collapsedRows = nextCollapsed;
+      } else {
+        sheet.colLevels = nextLevels;
+        sheet.collapsedCols = nextCollapsed;
+      }
       sheet.merges = sheet.merges.flatMap((m) => {
         const area = shiftArea(m, rows, at, count);
         return area && (area.r1 !== area.r2 || area.c1 !== area.c2) ? [area] : [];
@@ -1400,6 +1479,9 @@ export class Workbook {
       freezeRows: sheet.freezeRows, freezeCols: sheet.freezeCols, merges: sheet.merges, tabColor: sheet.tabColor, hidden: sheet.hidden, showGrid: sheet.showGrid,
       filter: sheet.filter, filterHidden: [...sheet.filterHidden], tables: sheet.tables, validations: sheet.validations, conditionals: sheet.conditionals, charts: sheet.charts, pivots: sheet.pivots,
       sparklines: sheet.sparklines.length ? sheet.sparklines : undefined, slicers: sheet.slicers.length ? sheet.slicers : undefined,
+      pictures: sheet.pictures.length ? sheet.pictures : undefined,
+      rowLevels: sheet.rowLevels.size ? [...sheet.rowLevels] : undefined, colLevels: sheet.colLevels.size ? [...sheet.colLevels] : undefined,
+      collapsedRows: sheet.collapsedRows.size ? [...sheet.collapsedRows] : undefined, collapsedCols: sheet.collapsedCols.size ? [...sheet.collapsedCols] : undefined,
     };
   }
 
@@ -1433,6 +1515,11 @@ export class Workbook {
     sheet.pivots = data.pivots ?? [];
     sheet.sparklines = data.sparklines ?? [];
     sheet.slicers = data.slicers ?? [];
+    sheet.pictures = data.pictures ?? [];
+    sheet.rowLevels = new Map(data.rowLevels ?? []);
+    sheet.colLevels = new Map(data.colLevels ?? []);
+    sheet.collapsedRows = new Set(data.collapsedRows ?? []);
+    sheet.collapsedCols = new Set(data.collapsedCols ?? []);
     sheet.boundsStale = true;
     return sheet;
   }
@@ -1544,6 +1631,11 @@ export interface SheetJSON {
   pivots?: PivotDef[];
   sparklines?: SparklineGroup[];
   slicers?: SlicerDef[];
+  pictures?: PictureDef[];
+  rowLevels?: [number, number][];
+  colLevels?: [number, number][];
+  collapsedRows?: number[];
+  collapsedCols?: number[];
 }
 export interface WorkbookJSON {
   format: "flowlabs-workbook";

@@ -17,6 +17,7 @@ import { dragBox } from "./layout";
 import type { Selection } from "./render";
 import { SparklineDialog } from "./sparklines";
 import { InsertSlicerDialog, SlicerDialog } from "./slicers";
+import { GoalSeekDialog } from "./whatif";
 
 // ------------------------------------------------------------------------------ small popovers
 
@@ -191,6 +192,8 @@ export type DataDialog =
   | { kind: "chart"; chart?: ChartDef }
   | { kind: "sparklines"; edit?: { group: SparklineGroup; row: number; col: number } }
   | { kind: "slicer"; slicer?: SlicerDef }
+  | { kind: "picture" }
+  | { kind: "goalseek" }
   | { kind: "paste" };
 
 interface Props {
@@ -215,6 +218,8 @@ export function DataDialogs({ dialog, onPaste, onPivot, onSwitch, ...p }: Props 
     case "chart": return <ChartDialog {...p} chart={dialog.chart} />;
     case "sparklines": return <SparklineDialog {...p} edit={dialog.edit} />;
     case "slicer": return dialog.slicer ? <SlicerDialog {...p} slicer={dialog.slicer} /> : <InsertSlicerDialog {...p} />;
+    case "goalseek": return <GoalSeekDialog {...p} />;
+    case "picture": return null;
     case "paste": return <PasteSpecial onClose={p.onClose} onPaste={onPaste} />;
   }
 }
