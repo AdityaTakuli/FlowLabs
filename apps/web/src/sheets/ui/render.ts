@@ -6,6 +6,7 @@ import type { BorderEdge, Sheet, Sparkline, SparklineGroup, Style, Workbook } fr
 import { conditionalLooks, TABLE_STYLES, validationAt, type CondLook } from "../engine/features";
 import { sparklineIndex, sparklineScale, sparklineShape, sparklineValues } from "../engine/sparklines";
 import { outlineGroups } from "../engine/outline";
+import { cellIssues } from "../engine/checks";
 import type { TraceArrow } from "../engine/audit";
 import { cellRect, HEADER_H, HEADER_W, type Layout } from "./layout";
 import { BTN, colButton, colLineY, levelButtons, rowButton, rowLineX } from "./outline";
@@ -23,6 +24,8 @@ export interface Theme {
   accentSoft: string;
   frozen: string;
   error: string;
+  /** Error checking's marks. */
+  check: string;
 }
 
 export function readTheme(el: HTMLElement): Theme {
@@ -41,6 +44,7 @@ export function readTheme(el: HTMLElement): Theme {
     accentSoft: v("--sh-accent-soft", "rgba(10,132,255,0.12)"),
     frozen: v("--sh-frozen", "#c7c7cc"),
     error: v("--sh-error", "#ff3b30"),
+    check: v("--sh-check", "#1e9e4a"),
   };
 }
 
@@ -70,6 +74,27 @@ export interface Overlay {
   arrows?: TraceArrow[];
   /** Format Painter is on: the copied cells get marching ants. */
   painting?: Area | null;
+  /** Error checking's green marks are shown. */
+  errorMarks?: boolean;
+}
+
+// Which cells get a green mark, worked out once for each change to the workbook (not on every
+// frame while scrolling).
+const markCache = new WeakMap<Workbook, { version: number; sheet: number; marks: Map<number, boolean> }>();
+export function hasErrorMark(wb: Workbook, sheet: Sheet, row: number, col: number): boolean {
+  let c = markCache.get(wb);
+  if (!c || c.version !== wb.version || c.sheet !== sheet.uid) markCache.set(wb, (c = { version: wb.version, sheet: sheet.uid, marks: new Map() }));
+  const k = key(row, col);
+  let on = c.marks.get(k);
+  if (on === undefined) {
+    try {
+      on = cellIssues(wb, sheet, row, col).length > 0;
+    } catch {
+      on = false;
+    }
+    c.marks.set(k, on);
+  }
+  return on;
 }
 
 /** Where a filter button sits in a header cell (also used to hit-test clicks on it). */
@@ -426,6 +451,15 @@ export function draw(
           ctx.moveTo(box.x + box.w - 6, box.y + 1);
           ctx.lineTo(box.x + box.w - 1, box.y + 1);
           ctx.lineTo(box.x + box.w - 1, box.y + 6);
+          ctx.fill();
+        }
+        if (cell && overlay.errorMarks && hasErrorMark(wb, sheet, r, c)) {
+          // error checking: a green corner, top left
+          ctx.fillStyle = theme.check;
+          ctx.beginPath();
+          ctx.moveTo(box.x + 1, box.y + 1);
+          ctx.lineTo(box.x + 7, box.y + 1);
+          ctx.lineTo(box.x + 1, box.y + 7);
           ctx.fill();
         }
         if (!text) continue;

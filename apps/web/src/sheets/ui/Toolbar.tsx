@@ -106,8 +106,11 @@ export type TraceCommand = "precedents" | "dependents" | "clear" | "select-prece
 
 export function Toolbar({
   wb, sheet, sel, onDialog, showFormulas, setShowFormulas, onAutoSum, onSort, run, onPaste, onCopy, onData, onFilter, onFlashFill, onCircle,
-  painter, onPainter, onTrace, tracing, watchOpen, onWatch, onUnprotect,
+  painter, onPainter, onTrace, tracing, watchOpen, onWatch, onUnprotect, errorMarks, onErrorMarks,
 }: {
+  /** Error checking's green marks are shown. */
+  errorMarks: boolean;
+  onErrorMarks: (on: boolean) => void;
   /** Format Painter: off, on for one paint, or kept on (double-click). */
   painter: "off" | "once" | "sticky";
   onPainter: (sticky: boolean) => void;
@@ -296,6 +299,8 @@ export function Toolbar({
               })()}
               <button onClick={() => { onData({ kind: "subtotal" }); close(); }}>Subtotal…</button>
               <button onClick={() => { onData({ kind: "goalseek" }); close(); }}>Goal Seek…</button>
+              <button onClick={() => { onData({ kind: "datatable" }); close(); }}>Data table…</button>
+              <button onClick={() => { onData({ kind: "scenarios" }); close(); }}>Scenario Manager…</button>
               <div className="sheet-pop-sep" />
               <button onClick={() => { onData({ kind: "split" }); close(); }}>Text to columns…</button>
               <button onClick={() => { onData({ kind: "dedupe" }); close(); }}>Remove duplicates…</button>
@@ -315,6 +320,10 @@ export function Toolbar({
               <div className="sheet-pop-sep" />
               <button onClick={() => { onTrace("select-precedents"); close(); }}>Select precedents <kbd>Ctrl [</kbd></button>
               <button onClick={() => { onTrace("select-dependents"); close(); }}>Select dependents <kbd>Ctrl ]</kbd></button>
+              <div className="sheet-pop-sep" />
+              <button onClick={() => { onDialog({ kind: "evaluate", row: sel.active.row, col: sel.active.col }); close(); }}>Evaluate formula…</button>
+              <button onClick={() => { onDialog({ kind: "errors" }); close(); }}>Error checking…</button>
+              <button role="menuitemcheckbox" aria-checked={errorMarks} onClick={() => { onErrorMarks(!errorMarks); close(); }}>{errorMarks ? "Hide error marks" : "Show error marks"}</button>
               <div className="sheet-pop-sep" />
               <button onClick={() => { onWatch(); close(); }}>{watchOpen ? "Close the Watch Window" : "Watch Window"}</button>
               <button onClick={() => { setShowFormulas(!showFormulas); close(); }}>{showFormulas ? "Show values" : "Show formulas"} <kbd>Ctrl `</kbd></button>

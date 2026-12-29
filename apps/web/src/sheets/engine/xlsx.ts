@@ -5,7 +5,9 @@ import { XLSX_BUILTIN, formatValue, isDateFormat } from "./format";
 import { plainName, shiftFormula, tokenize } from "./parser";
 import { CellError, parseNumber } from "./values";
 import { escapeXml, kid, kids, parseXml, textOf, unzip, zip, type XmlNode } from "./zip";
-import { DEFAULT_ALLOW, type AutoFilter, type BorderEdge, type CellJSON, type Conditional, type FilterSpec, type Protection, type ProtectionAllow, type SheetJSON, type Style, type TableDef, type Validation, type Workbook, type WorkbookJSON } from "./workbook";
+import { DEFAULT_ALLOW, type AutoFilter, type BorderEdge, type CellJSON, type Conditional, type FilterSpec, type Protection, type ProtectionAllow, type ErrorKind, type Scenario, type Sheet, type SheetJSON, type Style, type TableDef, type Validation, type Workbook, type WorkbookJSON } from "./workbook";
+import { scenarioValue } from "./whatif";
+import { ERROR_KINDS, IGNORED_ATTRS } from "./checks";
 import { uid } from "./features";
 import { readSheetCharts, writeSheetCharts } from "./xlsxCharts";
 import { readSparklines, sparklinesXml } from "./xlsxSparklines";
@@ -435,6 +437,20 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
         const fNode = kid(c, "f");
         if (fNode) {
           let f = fNode.text;
+          // a data table: =TABLE(row input, column input) over its results, which it works out again
+          if (fNode.attrs.t === "dataTable" && fNode.attrs.ref) {
+            const area = parseArea(fNode.attrs.ref);
+            const yes = (x: string | undefined) => x === "1" || x === "true";
+            // an input cell that was deleted reads #REF!, as in Excel
+            const pick = (name: "r1" | "r2", del: "del1" | "del2") => (yes(fNode.attrs[del]) ? "#REF!" : (fNode.attrs[name] ?? "").replace(/\$/g, ""));
+            const r1 = pick("r1", "del1");
+            const r2 = pick("r2", "del2");
+            if (area && r1) {
+              f = yes(fNode.attrs.dt2D) ? `TABLE(${r1},${r2})` : yes(fNode.attrs.dtr) ? `TABLE(${r1},)` : `TABLE(,${r1})`;
+              (json.dataTables ??= []).push({ area });
+              arrays.push(area);
+            }
+          }
           if (fNode.attrs.t === "array" && fNode.attrs.ref) {
             const area = parseArea(fNode.attrs.ref);
             if (area && (area.r1 !== area.r2 || area.c1 !== area.c2)) arrays.push(area);
@@ -488,6 +504,10 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
       return a ? [{ row: a.r1, col: a.c1 }] : [];
     });
     if (watches.length) json.watches = watches;
+    const scenarios = readScenarios(kid(root, "scenarios"));
+    if (scenarios.length) json.scenarios = scenarios;
+    const ignored = readIgnoredErrors(kid(root, "ignoredErrors"));
+    if (ignored.length) json.ignoredErrors = ignored;
     const filter = kid(root, "autoFilter");
     if (filter?.attrs.ref) {
       const area = parseArea(filter.attrs.ref);
@@ -724,7 +744,8 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
       if (cell.f !== undefined) {
         const v = cell.v;
         const spill = sheet.spills.get(k);
-        const f = spill ? `<f t="array" ref="${cellName(spill.r1, spill.c1)}:${cellName(spill.r2, spill.c2)}">${escapeXml(forFile(cell.f))}</f>` : `<f>${escapeXml(forFile(cell.f))}</f>`;
+        const table = dataTableXml(sheet, r, c, cell.f);
+        const f = table ?? (spill ? `<f t="array" ref="${cellName(spill.r1, spill.c1)}:${cellName(spill.r2, spill.c2)}">${escapeXml(forFile(cell.f))}</f>` : `<f>${escapeXml(forFile(cell.f))}</f>`);
         if (typeof v === "number") xml = `<c r="${ref}"${sAttr}>${f}<v>${v}</v></c>`;
         else if (typeof v === "boolean") xml = `<c r="${ref}"${sAttr} t="b">${f}<v>${v ? 1 : 0}</v></c>`;
         else if (v instanceof CellError) xml = `<c r="${ref}"${sAttr} t="e">${f}<v>${escapeXml(v.code)}</v></c>`;
@@ -868,7 +889,7 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
     }
     sheetFiles.push([
       `xl/worksheets/sheet${index + 1}.xml`,
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="${dimension}"/>${views}<sheetFormatPr defaultRowHeight="18" defaultColWidth="${colChars(96).toFixed(2)}"${outlineRows ? ` outlineLevelRow="${outlineRows}"` : ""}${outlineCols ? ` outlineLevelCol="${outlineCols}"` : ""}/>${colXml}<sheetData>${rowXml.join("")}</sheetData>${sheet.protection ? protectionXml(sheet.protection) : ""}${filter}${merges}${cfXml}${dvXml}${sheet.watches.length ? `<cellWatches>${sheet.watches.map((w) => `<cellWatch r="${cellName(w.row, w.col)}"/>`).join("")}</cellWatches>` : ""}${drawingXml}${parts}${(() => {
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="${dimension}"/>${views}<sheetFormatPr defaultRowHeight="18" defaultColWidth="${colChars(96).toFixed(2)}"${outlineRows ? ` outlineLevelRow="${outlineRows}"` : ""}${outlineCols ? ` outlineLevelCol="${outlineCols}"` : ""}/>${colXml}<sheetData>${rowXml.join("")}</sheetData>${sheet.protection ? protectionXml(sheet.protection) : ""}${scenariosXml(sheet)}${filter}${merges}${cfXml}${dvXml}${sheet.watches.length ? `<cellWatches>${sheet.watches.map((w) => `<cellWatch r="${cellName(w.row, w.col)}"/>`).join("")}</cellWatches>` : ""}${ignoredErrorsXml(sheet)}${drawingXml}${parts}${(() => {
         const ext = sparklinesXml(wb, sheet) + slicerExt;
         return ext ? `<extLst>${ext}</extLst>` : "";
       })()}</worksheet>`,
@@ -1031,4 +1052,99 @@ function protectionXml(p: Protection): string {
     else if (prot !== dflt) attrs += ` ${attr}="${prot ? 1 : 0}"`;
   }
   return `<sheetProtection${attrs}/>`;
+}
+
+// --------------------------------------------------------------------------- What-If Analysis
+
+/** A data table's top-left result cell as Excel keeps it: <f t="dataTable" …/> (r1 the row input
+ * of a two-input table, else its one input; dtr when that input takes values across a row). */
+function dataTableXml(sheet: Sheet, row: number, col: number, f: string): string | null {
+  const m = /^\s*TABLE\s*\(([\s\S]*)\)\s*$/i.exec(f);
+  if (!m) return null;
+  // the two inputs, split at the comma outside quoted sheet names
+  const args: string[] = [""];
+  let quoted = false;
+  for (const ch of m[1]!) {
+    if (ch === "'") quoted = !quoted;
+    if (ch === "," && !quoted) args.push("");
+    else args[args.length - 1] += ch;
+  }
+  // a cell as Excel keeps it here (no $, no sheet: a data table's inputs are on its own sheet);
+  // null: none given; "deleted": a reference that's gone (#REF!) or isn't one cell
+  const input = (text: string | undefined): string | null | "deleted" => {
+    const t = (text ?? "").trim();
+    if (!t) return null;
+    const cell = t.replace(/^(?:'(?:[^']|'')*'|[^!']+)!/, "").replace(/\$/g, "").toUpperCase();
+    return /^[A-Z]{1,3}[1-9]\d*$/.test(cell) ? cell : "deleted";
+  };
+  const [rowIn, colIn] = [input(args[0]), input(args[1])];
+  const def = sheet.dataTables.find((t) => t.area.r1 === row && t.area.c1 === col);
+  const area = def?.area ?? sheet.spills.get(key(row, col)) ?? { r1: row, c1: col, r2: row, c2: col };
+  const ref = `${cellName(area.r1, area.c1)}:${cellName(area.r2, area.c2)}`;
+  const at = (name: "r1" | "r2", del: "del1" | "del2", v: string | "deleted") => (v === "deleted" ? ` ${del}="1"` : ` ${name}="${v}"`);
+  if (rowIn && colIn) return `<f t="dataTable" ref="${ref}" dt2D="1" dtr="1"${at("r1", "del1", rowIn)}${at("r2", "del2", colIn)}/>`;
+  if (rowIn) return `<f t="dataTable" ref="${ref}" dt2D="0" dtr="1"${at("r1", "del1", rowIn)}/>`;
+  return `<f t="dataTable" ref="${ref}" dt2D="0" dtr="0"${colIn ? at("r1", "del1", colIn) : ' del1="1"'}/>`;
+}
+
+function readScenarios(node: XmlNode | undefined): Scenario[] {
+  const out: Scenario[] = [];
+  for (const sc of kids(node, "scenario")) {
+    const cells: { row: number; col: number }[] = [];
+    const values: (number | string | boolean | null)[] = [];
+    for (const input of kids(sc, "inputCells")) {
+      const a = input.attrs.r ? parseArea(input.attrs.r) : null;
+      if (!a || input.attrs.deleted === "1") continue;
+      cells.push({ row: a.r1, col: a.c1 });
+      values.push(scenarioValue(input.attrs.val ?? ""));
+    }
+    const name = sc.attrs.name?.trim();
+    if (!name || !cells.length || out.some((x) => x.name.toLowerCase() === name.toLowerCase())) continue;
+    out.push({ name, cells, values, ...(sc.attrs.comment ? { comment: sc.attrs.comment } : {}) });
+  }
+  return out;
+}
+
+function scenariosXml(sheet: Sheet): string {
+  if (!sheet.scenarios.length) return "";
+  const all: string[] = [];
+  for (const sc of sheet.scenarios) for (const p of sc.cells) if (!all.includes(cellName(p.row, p.col))) all.push(cellName(p.row, p.col));
+  const val = (v: number | string | boolean | null) => (v === null ? "" : typeof v === "boolean" ? (v ? "TRUE" : "FALSE") : String(v));
+  const list = sheet.scenarios.map((sc) => `<scenario name="${escapeXml(sc.name)}" count="${sc.cells.length}"${sc.comment ? ` comment="${escapeXml(sc.comment)}"` : ""}>${sc.cells.map((p, i) => `<inputCells r="${cellName(p.row, p.col)}" val="${escapeXml(val(sc.values[i] ?? null))}"/>`).join("")}</scenario>`);
+  return `<scenarios current="0" show="0" sqref="${all.join(" ")}">${list.join("")}</scenarios>`;
+}
+
+// ------------------------------------------------------------------------- error checking
+
+function readIgnoredErrors(node: XmlNode | undefined): [number, number, ErrorKind[]][] {
+  const found = new Map<number, ErrorKind[]>();
+  let budget = 100_000;
+  for (const ie of kids(node, "ignoredError")) {
+    const kinds = (Object.entries(IGNORED_ATTRS) as [ErrorKind, string][]).filter(([, attr]) => ie.attrs[attr] === "1" || ie.attrs[attr] === "true").map(([k]) => k);
+    if (!kinds.length) continue;
+    for (const a of sqref(ie.attrs.sqref ?? ""))
+      for (let r = a.r1; r <= a.r2 && budget > 0; r++)
+        for (let c = a.c1; c <= a.c2 && budget > 0; c++, budget--) {
+          const k = key(r, c);
+          const list = found.get(k) ?? [];
+          for (const x of kinds) if (!list.includes(x)) list.push(x);
+          found.set(k, list);
+        }
+  }
+  return [...found].map(([k, kinds]) => [keyRow(k), keyCol(k), kinds]);
+}
+
+function ignoredErrorsXml(sheet: Sheet): string {
+  if (!sheet.ignoredErrors.size) return "";
+  // one <ignoredError> for each set of marks, with all its cells
+  const groups = new Map<string, string[]>();
+  for (const [k, kinds] of sheet.ignoredErrors) {
+    const id = ERROR_KINDS.filter((x) => kinds.includes(x)).join(" ");
+    if (!id) continue;
+    const list = groups.get(id) ?? [];
+    list.push(cellName(keyRow(k), keyCol(k)));
+    groups.set(id, list);
+  }
+  const items = [...groups].map(([id, cells]) => `<ignoredError sqref="${cells.join(" ")}"${id.split(" ").map((k) => ` ${IGNORED_ATTRS[k as ErrorKind]}="1"`).join("")}/>`);
+  return items.length ? `<ignoredErrors>${items.join("")}</ignoredErrors>` : "";
 }

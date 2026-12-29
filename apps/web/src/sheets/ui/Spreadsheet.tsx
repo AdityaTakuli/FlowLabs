@@ -14,7 +14,7 @@ import { Icon } from "../../components/Icon";
 import { useAiTarget } from "../../components/AiPanel";
 import { applyStyle, autoSum, currentRegion, describeArea, fillFrom, fullCols, fullRows, jump, shiftSelection, sortArea, statusOf, toggleAbsolute, toggleStyle } from "./commands";
 import { cellRect, HEADER_H, HEADER_W, hit, makeLayout } from "./layout";
-import { draw, fitHeight, fitWidth, readTheme, REF_COLORS, type Overlay, type Selection, type Theme } from "./render";
+import { draw, fitHeight, fitWidth, hasErrorMark, readTheme, REF_COLORS, type Overlay, type Selection, type Theme } from "./render";
 import { FileMenu, Toolbar } from "./Toolbar";
 import { ContextMenu, Dialogs, type DialogState, type MenuState } from "./dialogs";
 import { ChartLayer, DataDialogs, FilterMenu, ListMenu, PivotPanel, type DataDialog } from "./data";
@@ -27,6 +27,7 @@ import { addTrace, traceArrows, type Trace } from "../engine/audit";
 import { copyFormats, paintFormats, type FormatClip } from "../engine/painter";
 import { nextUnlocked } from "../engine/protect";
 import { startUnprotect, WatchWindow } from "./tools";
+import { ErrorTag } from "./checking";
 import type { TraceCommand } from "./Toolbar";
 import { applyBorders, lastFormat } from "./commands";
 import { applyFilter, checkValidation, flashFill, invalidCells, listItems, pivotAt, region, toggleFilter, validationAt } from "../engine/features";
@@ -112,6 +113,22 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
   /** Tracer arrows, and the workbook version they were drawn for (any change clears them, as in Excel). */
   const [traces, setTraces] = useState<{ list: Trace[]; version: number }>({ list: [], version: -1 });
   const [watchOpen, setWatchOpen] = useState(false);
+  // error checking's green marks: on unless turned off (kept between visits)
+  const [errorMarks, setErrorMarksState] = useState(() => {
+    try {
+      return localStorage.getItem("flowlabs-sheets-error-marks") !== "off";
+    } catch {
+      return true;
+    }
+  });
+  const setErrorMarks = (on: boolean) => {
+    setErrorMarksState(on);
+    try {
+      localStorage.setItem("flowlabs-sheets-error-marks", on ? "on" : "off");
+    } catch {
+      /* not kept */
+    }
+  };
   const [headless, setHeadless] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const [, setVersion] = useState(0);
@@ -194,6 +211,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
     invalid: invalid ?? undefined,
     arrows: traces.list.length && traces.version === wb.version ? traceArrows(wb, traces.list) : undefined,
     painting: painter && painter.clip.sheet === sheet.uid ? painter.clip.area : null,
+    errorMarks,
   };
   const state = useRef({ overlay, layout, sheet, zoom });
   state.current = { overlay, layout, sheet, zoom };
@@ -1745,6 +1763,8 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
         onTrace={onTrace}
         tracing={traces.list.length > 0 && traces.version === wb.version}
         watchOpen={watchOpen}
+        errorMarks={errorMarks}
+        onErrorMarks={setErrorMarks}
         onWatch={() => setWatchOpen((v) => !v)}
         onUnprotect={() => startUnprotect(wb, sheet, () => setDialog({ kind: "protect" }), notify)}
         onData={(d) => (d.kind === "picture" ? pictureInput.current?.click() : setData(d))}
@@ -1914,6 +1934,16 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
             <div className="sheet-note" style={{ left: box.x + box.w + 6, top: box.y }}>
               {cell.note}
             </div>
+          );
+        })()}
+        {errorMarks && !edit && sheet.cells.has(key(active.row, active.col)) && hasErrorMark(wb, sheet, active.row, active.col) && (() => {
+          const box = cellRect(layout, active.row, active.col, scroll.current.x, scroll.current.y);
+          // left of the cell, as in Excel; right of it when there's no room
+          const x = box.x - 24 >= HEADER_W ? box.x - 24 : box.x + box.w + 4;
+          return (
+            <ErrorTag key={`${sheet.uid}:${active.row}:${active.col}`} wb={wb} sheet={sheet} row={active.row} col={active.col} x={x} y={box.y + Math.max(0, (box.h - 20) / 2)} run={run}
+              onEvaluate={(row, col) => setDialog({ kind: "evaluate", row, col })}
+              onAll={() => setDialog({ kind: "errors" })} />
           );
         })()}
         {(() => {
@@ -2126,6 +2156,15 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
             });
           }}
           onGoTo={goTo}
+          onDialog={setDialog}
+          onSelectAreas={(areas) => {
+            if (!areas.length) return;
+            const a = areas[0]!;
+            anchor.current = { row: a.r1, col: a.c1 };
+            cursor.current = { row: a.r2, col: a.c2 };
+            setSel({ active: { row: a.r1, col: a.c1 }, ranges: areas });
+            reveal(a.r1, a.c1);
+          }}
           onInsertFunction={(name) => {
             const text = `=${name}(`;
             setDialog(null);

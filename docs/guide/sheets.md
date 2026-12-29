@@ -156,6 +156,16 @@ From the **Data** menu:
   value you want. Say B4 holds `=-PMT(B3/12,B2,B1)`: set B4 to 500 by changing B3, and Goal Seek
   finds the rate that makes the payment 500. It shows what it found, and **Keep it** puts it in the
   cell (**Ctrl+Z** takes it back).
+- **Data table** (**Data → Data table…**): a formula worked out for many values of one input, or of
+  two. With the loan above, type rates down D2:D4 and `=B4` in E1, select D1:E4 and give B3 (the
+  rate) as the **column input cell**: E2:E4 show the payment for each rate. For two inputs, put the
+  formula in the top-left corner, one input's values along the top and the other's down the side,
+  and give both cells. The table follows its formulas from then on. Its cells come from
+  `=TABLE(…)`, so they can be formatted, and the whole table cleared, but not typed over one by one.
+- **Scenario Manager** (**Data → Scenario Manager…**): named sets of values for some cells (a best
+  case, a worst case) to switch between. **Add** keeps up to 32 cells' values; **Show** puts a
+  scenario's values in (**Ctrl+Z** puts the old ones back); **Summary** makes a sheet with each
+  scenario beside the values there now, and what the result cells you name would show with each.
 - **Text to columns** splits a column by commas, tabs, spaces or any character, or by fixed widths.
 - **Remove duplicates** keeps the first of rows that repeat in the columns you choose.
 - **Flash fill** (**Ctrl+E**): type one or two examples next to the data (such as `Lee, Ann` beside
@@ -172,7 +182,21 @@ the values themselves with data bars, colour scales and icon sets. **Manage rule
 ## Find, check, print
 
 - **Ctrl+F** finds and **Ctrl+H** replaces, in values or formulas, on one sheet or all.
-- **Ctrl+G** (or **F5**) goes to a cell, range or name.
+- **Ctrl+G** (or **F5**) goes to a cell, range or name. **Special…** selects the cells of one kind:
+  blanks, constants or formulas (numbers, text, logicals or errors), notes, the current region or
+  array, row or column differences, precedents and dependents (direct or all levels), the last
+  cell, visible cells only, or cells with conditional formats or data validation. It looks within
+  the selection, or the whole sheet when one cell is selected.
+- **Formulas → Evaluate formula** works a formula out one step at a time: each click shows the value
+  of the underlined part, in the order Excel works them out. **Step in** shows the formula of the
+  cell a reference points to, and **Step out** goes back with its value.
+- Green corners (top left) mark cells that look like mistakes: a formula giving an error, a number
+  kept as text, a formula unlike the ones above and below it (or either side), a total whose range
+  stops short of numbers right next to it, and a formula in an unlocked cell. Select the cell and
+  the button beside it says what's wrong and fixes it (**Convert to number**, **Copy formula from
+  above**, **Include the cells next to it**, **Lock the cell**) or **Ignore error** for that cell.
+  **Formulas → Error checking** goes through every mark on the sheet; **Hide error marks** turns
+  them off.
 - **Ctrl+`** shows formulas instead of values.
 - **Formulas → Trace precedents** draws arrows from the cells a formula reads to it (a range gets a
   box; red arrows come from cells showing an error, dashed ones from another sheet). **Trace
@@ -209,8 +233,8 @@ mistake; it is not encryption, and a lost password can't be found again.
 open: values, formulas, number formats, fonts, fills, borders, alignment, merged cells, column
 widths, row heights, frozen panes, filters (with the values they keep), tables, data validation,
 conditional formatting, names, charts, sparklines, table slicers, pictures, grouped rows and
-columns, subtotals, protected sheets (with locked and hidden cells) and watched cells. Charts in the
-file keep their
+columns, subtotals, protected sheets (with locked and hidden cells), watched cells, data tables,
+scenarios and ignored error marks. Charts in the file keep their
 place, data and title, and carry their numbers too, so programs that do not recalculate show them.
 PivotTables are saved as the values they show, so their slicers are not saved. **Download this
 sheet as .csv** saves the values as they show.

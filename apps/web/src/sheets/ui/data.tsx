@@ -17,7 +17,7 @@ import { dragBox } from "./layout";
 import type { Selection } from "./render";
 import { SparklineDialog } from "./sparklines";
 import { InsertSlicerDialog, SlicerDialog } from "./slicers";
-import { GoalSeekDialog } from "./whatif";
+import { DataTableDialog, GoalSeekDialog, ScenarioManager } from "./whatif";
 import { SubtotalDialog } from "./tools";
 
 // ------------------------------------------------------------------------------ small popovers
@@ -195,6 +195,8 @@ export type DataDialog =
   | { kind: "slicer"; slicer?: SlicerDef }
   | { kind: "picture" }
   | { kind: "goalseek" }
+  | { kind: "datatable" }
+  | { kind: "scenarios" }
   | { kind: "subtotal" }
   | { kind: "paste" };
 
@@ -221,6 +223,8 @@ export function DataDialogs({ dialog, onPaste, onPivot, onSwitch, onSelectArea, 
     case "sparklines": return <SparklineDialog {...p} edit={dialog.edit} />;
     case "slicer": return dialog.slicer ? <SlicerDialog {...p} slicer={dialog.slicer} /> : <InsertSlicerDialog {...p} />;
     case "goalseek": return <GoalSeekDialog {...p} />;
+    case "datatable": return <DataTableDialog {...p} />;
+    case "scenarios": return <ScenarioManager {...p} onSwitch={onSwitch} />;
     case "subtotal": return <SubtotalDialog {...p} onDone={onSelectArea} />;
     case "picture": return null;
     case "paste": return <PasteSpecial onClose={p.onClose} onPaste={onPaste} />;

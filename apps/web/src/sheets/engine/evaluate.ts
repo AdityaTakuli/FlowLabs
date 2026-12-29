@@ -29,6 +29,13 @@ export interface Context {
   /** NOW() and RAND() for this calculation. */
   now(): number;
   random(): number;
+  /**
+   * What a cell would show if some cells held other values (data tables, scenario summaries): only
+   * what depends on them is worked out again, and nothing in the workbook changes.
+   */
+  whatIf?(inputs: { sheet: number; row: number; col: number }[], trials: { values: Scalar[]; target: { sheet: number; row: number; col: number } }[]): Scalar[];
+  /** The results area of the data table whose top-left result cell this is (this sheet), or null. */
+  dataTable?(row: number, col: number): { r1: number; c1: number; r2: number; c2: number } | null;
 }
 
 export type Args = Value[];

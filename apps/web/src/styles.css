@@ -1177,7 +1177,7 @@ kbd { font-family: var(--font); font-size: 0.82em; font-weight: 600; background:
 .sheet-app {
   --sh-bg: var(--sheet); --sh-grid: #e3e3e8; --sh-text: var(--text); --sh-dim: var(--text-faint);
   --sh-header: var(--sheet-2); --sh-header-text: var(--text-faint); --sh-header-active: var(--sheet-3); --sh-header-active-text: var(--text);
-  --sh-accent: #1a73e8; --sh-accent-soft: rgba(26, 115, 232, 0.1); --sh-frozen: var(--edge-faint); --sh-error: var(--red);
+  --sh-accent: #1a73e8; --sh-accent-soft: rgba(26, 115, 232, 0.1); --sh-frozen: var(--edge-faint); --sh-error: var(--red); --sh-check: var(--green);
   display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; background: var(--sheet);
 }
 @media (prefers-color-scheme: dark) {
@@ -1752,3 +1752,35 @@ kbd { font-family: var(--font); font-size: 0.82em; font-weight: 600; background:
 .bi-source-sql > select { width: 100%; margin-bottom: 6px; min-height: 30px; font-size: 13px; }
 .bi-source-sql .row { flex-wrap: wrap; gap: 6px; }
 .bi-source-sql .row > .faint { flex-basis: 100%; line-height: 1.4; }
+
+/* What-If: Scenario Manager */
+.sheet-scenarios { display: grid; grid-template-columns: minmax(160px, 220px) 1fr; gap: 14px; min-height: 160px; }
+.sheet-scenario-list { display: flex; flex-direction: column; gap: 2px; border: 1px solid var(--rule); border-radius: 10px; padding: 4px; overflow: auto; max-height: 260px; }
+.sheet-scenario-list > button { justify-content: flex-start; text-align: left; background: none; border-radius: 7px; padding: 6px 9px; }
+.sheet-scenario-list > button.on { background: var(--sheet-3); color: var(--text); }
+.sheet-scenario-info { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.sheet-scenario-info .mono { word-break: break-all; }
+
+/* Evaluate Formula */
+.sheet-eval { margin-bottom: 10px; }
+.sheet-eval-text { border: 1px solid var(--rule); border-radius: 10px; padding: 10px 12px; background: var(--sheet-2); white-space: pre-wrap; word-break: break-all; line-height: 1.6; min-height: 1.6em; max-height: 220px; overflow: auto; }
+.sheet-eval-text u { text-decoration: underline 2px var(--focus); text-underline-offset: 3px; background: color-mix(in srgb, var(--focus) 12%, transparent); border-radius: 3px; }
+
+/* Error checking: the button beside a marked cell */
+.sheet-error-tag { position: absolute; z-index: 30; }
+.sheet-error-tag-button { width: 20px; height: 20px; padding: 0; display: grid; place-items: center; border-radius: 6px; color: var(--orange); background: var(--sheet); border: 1px solid var(--rule-strong); box-shadow: var(--shadow-sm); }
+.sheet-error-tag-button:hover, .sheet-error-tag-button.on { background: var(--sheet-2); }
+.sheet-error-menu { width: 280px; left: 0; top: 24px; }
+.sheet-error-menu .sheet-error-item { display: flex; flex-direction: column; padding: 4px 6px 6px; }
+.sheet-error-menu .sheet-error-item strong { font-size: 12.5px; }
+.sheet-error-menu .sheet-error-item p { margin: 2px 0 6px; }
+.sheet-error-menu button { justify-content: flex-start; text-align: left; background: none; padding: 5px 8px; border-radius: 7px; }
+.sheet-error-menu button:hover { background: var(--sheet-2); }
+.sheet-error-menu hr { border: 0; border-top: 1px solid var(--rule); margin: 4px 0; }
+.sheet-error-title { font-size: 15px; margin: 14px 0 4px; }
+
+/* Go To Special */
+.sheet-special { margin-bottom: 10px; max-height: none; }
+.sheet-whatif-help { margin: 0 0 12px; padding-left: 18px; }
+.sheet-whatif-help li { margin: 2px 0; }
+.sheet-special-more { flex-wrap: wrap; gap: 6px 16px; min-height: 24px; padding-top: 8px; border-top: 1px solid var(--rule); }

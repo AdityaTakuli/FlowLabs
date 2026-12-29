@@ -1,6 +1,6 @@
 // A workbook: sheets of cells, their formulas and styles, and the calculation that keeps every
 // value up to date. Changes go through transactions, so each can be undone.
-import { type Area, colName, key, keyCol, keyRow, MAX_COLS, MAX_ROWS } from "./address";
+import { type Area, cellName, colName, key, keyCol, keyRow, MAX_COLS, MAX_ROWS } from "./address";
 import { parseDate } from "./dates";
 import { evaluate, resultScalar, type Context } from "./evaluate";
 import "./functions";
@@ -104,7 +104,25 @@ export interface Sheet {
   protection?: Protection;
   /** Cells shown in the Watch Window. */
   watches: { row: number; col: number }[];
+  /** What-If Analysis → Data Table: each one's results area (its top-left cell holds =TABLE(…)). */
+  dataTables: { area: Area }[];
+  /** What-If Analysis → Scenario Manager: named sets of values for some cells. */
+  scenarios: Scenario[];
+  /** Error checking marks turned off for a cell ("Ignore error"), by cell key. */
+  ignoredErrors: Map<number, ErrorKind[]>;
 }
+
+/** A Scenario Manager scenario: values for its changing cells, on its sheet. */
+export interface Scenario {
+  name: string;
+  cells: { row: number; col: number }[];
+  /** What each cell gets (as typed: numbers, text, TRUE/FALSE, or empty). */
+  values: (number | string | boolean | null)[];
+  comment?: string;
+}
+
+/** The mistakes error checking marks (Excel's error checking rules). */
+export type ErrorKind = "error" | "text-number" | "inconsistent" | "omits" | "unlocked";
 
 /** What people may still do on a protected sheet (Excel's Protect Sheet check boxes). */
 export interface ProtectionAllow {
@@ -143,6 +161,13 @@ export const ALLOW_LABELS: Record<keyof ProtectionAllow, string> = {
 };
 
 /** Changing something a sheet's protection doesn't allow. */
+/** A cell somewhere in the workbook. */
+export interface CellAt {
+  sheet: number;
+  row: number;
+  col: number;
+}
+
 export class ProtectedError extends Error {
   /** `why`: "the cell is locked", or what isn't allowed ("inserting rows"). */
   constructor(sheet: Sheet, why: string) {
@@ -161,6 +186,7 @@ const GUARDED: Partial<Record<keyof Sheet, keyof ProtectionAllow | null>> = {
   colWidths: "formatColumns", hiddenCols: "formatColumns", rowHeights: "formatRows", hiddenRows: "formatRows",
   filter: "autoFilter", filterHidden: "autoFilter", charts: "objects", pictures: "objects", slicers: "objects", pivots: "pivotTables",
   merges: null, tables: null, validations: null, conditionals: null, sparklines: null, rowLevels: null, colLevels: null, collapsedRows: null, collapsedCols: null,
+  dataTables: null, scenarios: null,
 };
 
 function sameValue(a: unknown, b: unknown): boolean {
@@ -374,7 +400,7 @@ function newSheet(uid: number, name: string): Sheet {
     uid, name, cells: new Map(), colWidths: new Map(), rowHeights: new Map(), hiddenRows: new Set(), hiddenCols: new Set(), freezeRows: 0, freezeCols: 0,
     merges: [], showGrid: true, spills: new Map(), spillOf: new Map(), blocked: new Map(), rows: 0, cols: 0, boundsStale: false,
     filterHidden: new Set(), tables: [], validations: [], conditionals: [], charts: [], pivots: [], sparklines: [], slicers: [], pictures: [],
-    rowLevels: new Map(), colLevels: new Map(), collapsedRows: new Set(), collapsedCols: new Set(), watches: [],
+    rowLevels: new Map(), colLevels: new Map(), collapsedRows: new Set(), collapsedCols: new Set(), watches: [], dataTables: [], scenarios: [], ignoredErrors: new Map(),
   };
 }
 
@@ -649,6 +675,7 @@ export class Workbook {
     const was = snapshot(before);
     const now = snapshot(next);
     if (sheet.protection && !this.unguarded) this.guardCell(sheet, was, now);
+    if (sheet.dataTables.length) this.guardDataTable(sheet, row, col, was, now);
     const apply = (c: Cell | null) => this.rawPut(sheet, k, c ? { ...c } : null);
     apply(now);
     this.record({ label: "", undo: () => apply(was), redo: () => apply(now) });
@@ -727,6 +754,17 @@ export class Workbook {
   }
 
   clear(sheet: Sheet, area: Area, what: "all" | "contents" | "formats" | "notes" = "contents") {
+    // a data table is cleared whole or not at all; cleared, it's gone
+    const goneTables: Area[] = [];
+    if ((what === "all" || what === "contents") && sheet.dataTables.length)
+      for (const { area: t } of sheet.dataTables) {
+        const meets = area.r1 <= t.r2 && area.r2 >= t.r1 && area.c1 <= t.c2 && area.c2 >= t.c1;
+        const whole = area.r1 <= t.r1 && area.c1 <= t.c1 && area.r2 >= t.r2 && area.c2 >= t.c2;
+        if (!meets || !/^\s*TABLE\s*\(/i.test(sheet.cells.get(key(t.r1, t.c1))?.f ?? "")) continue;
+        if (!whole) throw new Error(`That's part of the data table ${cellName(t.r1, t.c1)}:${cellName(t.r2, t.c2)}: select all of it to clear it.`);
+        goneTables.push(t);
+      }
+    if (goneTables.length) this.setSheetProp(sheet, "dataTables", sheet.dataTables.filter((t) => !goneTables.includes(t.area)));
     const keys = [...sheet.cells.keys()].filter((k) => keyRow(k) >= area.r1 && keyRow(k) <= area.r2 && keyCol(k) >= area.c1 && keyCol(k) <= area.c2);
     for (const k of keys) {
       const cell = sheet.cells.get(k)!;
@@ -776,6 +814,21 @@ export class Workbook {
     if (!sheet.protection.allow[what]) throw new ProtectedError(sheet, NOT_ALLOWED[what]);
   }
 
+  /** A data table's cells come from its TABLE formula: they can be formatted, and the whole table
+   * cleared, but nothing typed into them one by one (as in Excel). */
+  private guardDataTable(sheet: Sheet, row: number, col: number, was: Cell | null, now: Cell | null) {
+    if (!now || (now.f === undefined && now.v === null)) return;
+    if (was && was.f === now.f && (now.f !== undefined || sameValue(was.v, now.v))) return;
+    for (const t of sheet.dataTables) {
+      const a = t.area;
+      if (row < a.r1 || row > a.r2 || col < a.c1 || col > a.c2) continue;
+      const anchor = sheet.cells.get(key(a.r1, a.c1))?.f;
+      if (anchor === undefined || !/^\s*TABLE\s*\(/i.test(anchor)) continue;
+      if (row === a.r1 && col === a.c1 && now.f !== undefined && /^\s*TABLE\s*\(/i.test(now.f)) continue;
+      throw new Error(`${cellName(row, col)} is part of the data table ${cellName(a.r1, a.c1)}:${cellName(a.r2, a.c2)}, so it can't be changed by itself. Clear the whole table, or change the values along its edges.`);
+    }
+  }
+
   private guardCell(sheet: Sheet, was: Cell | null, now: Cell | null) {
     const content = (c: Cell | null) => (c ? [c.f ?? null, c.f !== undefined ? null : c.v instanceof CellError ? c.v.code : c.v, c.note ?? null, c.link ?? null] : [null, null, null, null]);
     const a = content(was);
@@ -798,8 +851,25 @@ export class Workbook {
     const copy = (v: Sheet[K]): Sheet[K] => (v instanceof Map ? (new Map(v) as Sheet[K]) : v instanceof Set ? (new Set(v) as Sheet[K]) : Array.isArray(v) ? ([...v] as Sheet[K]) : v);
     const before = copy(sheet[prop]);
     const after = copy(value);
-    sheet[prop] = copy(after);
-    this.record({ label: "", undo: () => (sheet[prop] = copy(before)), redo: () => (sheet[prop] = copy(after)) });
+    const set = (v: Sheet[K]) => {
+      sheet[prop] = copy(v);
+      // a data table's TABLE formula links to the table's edges, which come from its definition
+      if (prop === "dataTables") this.relinkTables(sheet, [...(before as Sheet["dataTables"]), ...(after as Sheet["dataTables"])]);
+    };
+    set(after);
+    this.record({ label: "", undo: () => set(before), redo: () => set(after) });
+  }
+
+  private relinkTables(sheet: Sheet, tables: { area: Area }[]) {
+    for (const { area } of tables) {
+      const k = key(area.r1, area.c1);
+      const cell = sheet.cells.get(k);
+      if (cell?.f === undefined || cell.tree === undefined) continue;
+      const g = gk(sheet.uid, k);
+      this.unlink(g);
+      this.link(g, cell);
+      this.pending.add(g);
+    }
   }
 
   setColWidth(sheet: Sheet, cols: number[], width: number | null) {
@@ -950,6 +1020,19 @@ export class Workbook {
         for (const [k, cell] of sheet.cells)
           if (map.index(rows ? keyRow(k) : keyCol(k)) === null && (cell.v !== null || cell.f !== undefined) && !this.style(cell.s).unlocked) throw new ProtectedError(sheet, `${rows ? "the rows" : "the columns"} have locked cells`);
     }
+    // a data table moves whole or goes whole: rows can't go in or out between its top row (or left
+    // column), which holds its formulas and values, and its results
+    for (const { area: t } of sheet.dataTables) {
+      if (!/^\s*TABLE\s*\(/i.test(sheet.cells.get(key(t.r1, t.c1))?.f ?? "")) continue;
+      const lo = rows ? t.r1 - 1 : t.c1 - 1;
+      const hi = rows ? t.r2 : t.c2;
+      const a = map.index(lo);
+      const b = map.index(hi);
+      if (a !== null && b !== null && b - a === hi - lo) continue;
+      let gone = true;
+      for (let i = lo; i <= hi && gone; i++) if (map.index(i) !== null) gone = false;
+      if (!gone) throw new Error(`That would split the data table ${cellName(t.r1 - 1, t.c1 - 1)}:${cellName(t.r2, t.c2)}. Insert or delete ${rows ? "rows" : "columns"} outside it, or delete all of it.`);
+    }
     if (map.inserts) {
       const { rows: used, cols: usedCols } = this.bounds(sheet);
       if ((rows ? used : usedCols) + map.total > limit) throw new Error(`There is no room: the sheet would pass ${rows ? "row " + limit.toLocaleString() : "column " + colName(limit - 1)}.`);
@@ -1039,6 +1122,17 @@ export class Workbook {
       }
       sheet.filterHidden = hiddenByFilter;
       sheet.tables = move(sheet.tables);
+      sheet.dataTables = move(sheet.dataTables);
+      sheet.scenarios = sheet.scenarios.map((sc) => {
+        const keep = sc.cells.map((p, i) => ({ p, v: sc.values[i] ?? null, m: moveIndex(rows ? p.row : p.col) })).filter((x) => x.m !== null);
+        return { ...sc, cells: keep.map((x) => (rows ? { row: x.m!, col: x.p.col } : { row: x.p.row, col: x.m! })), values: keep.map((x) => x.v) };
+      }).filter((sc) => sc.cells.length > 0); // a scenario whose cells are all gone goes too
+      const ignored = new Map<number, ErrorKind[]>();
+      for (const [k, kinds] of sheet.ignoredErrors) {
+        const m = moveIndex(rows ? keyRow(k) : keyCol(k));
+        if (m !== null) ignored.set(rows ? key(m, keyCol(k)) : key(keyRow(k), m), kinds);
+      }
+      sheet.ignoredErrors = ignored;
       sheet.validations = move(sheet.validations);
       sheet.conditionals = move(sheet.conditionals);
       // charts follow their data, which may be on another sheet than the chart
@@ -1190,7 +1284,15 @@ export class Workbook {
         case "union": n.items.forEach(visit); break;
         case "invoke": visit(n.fn); n.args.forEach((a) => a && visit(a)); break;
         case "call": {
-          if (FUNCTIONS[n.name]?.volatile) isVolatile = true;
+          if (n.name === "TABLE") {
+            // a data table depends on its top row and left column: its formulas and input values
+            // (and through them on everything they read)
+            const t = sheet.dataTables.find((d) => d.area.r1 === this.refRow && d.area.c1 === this.refCol)?.area;
+            if (t && t.r1 > 0 && t.c1 > 0) {
+              out.push({ sheet: sheet.uid, area: { r1: t.r1 - 1, c1: t.c1 - 1, r2: t.r2, c2: t.c1 - 1 } });
+              out.push({ sheet: sheet.uid, area: { r1: t.r1 - 1, c1: t.c1, r2: t.r1 - 1, c2: t.c2 } });
+            } else isVolatile = true; // a TABLE of unknown size reads as far as its values go
+          } else if (FUNCTIONS[n.name]?.volatile) isVolatile = true;
           if (!FUNCTIONS[n.name]) {
             const t = this.nameTree(n.name, sheet.uid);
             if (t && depth <= 8 && this.refsOf(sheet, t, out, depth + 1)) isVolatile = true;
@@ -1262,6 +1364,92 @@ export class Workbook {
       }
       s.boundsStale = true;
     }
+  }
+
+  /**
+   * What cells would show if some cells held other values: for each trial, the inputs take its
+   * values and the cells that depend on them are worked out again; the rest keep the values they
+   * have. Nothing in the workbook changes, so a data table can try every value of its inputs
+   * without undo steps or recalculation.
+   */
+  whatIf(inputs: CellAt[], trials: { values: Scalar[]; target: CellAt }[]): Scalar[] {
+    // what may change: everything reading the inputs, and what reads that, and so on
+    const affected = new Set<number>();
+    const queue = inputs.map((x) => gk(x.sheet, key(x.row, x.col)));
+    // volatile formulas (INDIRECT, OFFSET…) may read the inputs without a link to them: work them
+    // out again too, and what reads them (not other data tables, which would nest trials)
+    for (const g of this.volatile) {
+      const f = this.cellAt(g)?.f;
+      if (f !== undefined && !/^\s*TABLE\s*\(/i.test(f) && !affected.has(g)) {
+        affected.add(g);
+        queue.push(g);
+      }
+    }
+    while (queue.length) {
+      const g = queue.pop()!;
+      this.dependents(g, (d) => {
+        if (!affected.has(d)) {
+          affected.add(d);
+          queue.push(d);
+        }
+      });
+      const s = this.sheet(gSheet(g));
+      const area = s?.spills.get(gKey(g));
+      if (area) for (let r = area.r1; r <= area.r2 && r - area.r1 < 5000; r++) for (let c = area.c1; c <= area.c2 && c - area.c1 < 500; c++) if (r !== area.r1 || c !== area.c1) queue.push(gk(s!.uid, key(r, c)));
+    }
+    return trials.map((trial) => {
+      const overrides = new Map<number, Scalar>();
+      inputs.forEach((x, i) => overrides.set(gk(x.sheet, key(x.row, x.col)), trial.values[i] ?? null));
+      const memo = new Map<number, Value>();
+      const busy = new Set<number>();
+      const compute = (g: number): Value => {
+        const done = memo.get(g);
+        if (done !== undefined) return done;
+        // reading itself: circular, which shows 0 as in Excel
+        if (busy.has(g)) return 0;
+        const s = this.sheet(gSheet(g))!;
+        const cell = s.cells.get(gKey(g))!;
+        busy.add(g);
+        let v: Value;
+        try {
+          if (cell.tree === undefined) cell.tree = this.parseFormula(cell.f!);
+          v = cell.tree instanceof ParseError ? ERRORS["#NAME?"] : evaluate(cell.tree, ctxAt(s, keyRow(gKey(g)), keyCol(gKey(g))));
+        } catch (error) {
+          v = error instanceof RangeError ? new CellError("#NUM!", "too deep") : new CellError("#VALUE!", String(error));
+        } finally {
+          busy.delete(g);
+        }
+        memo.set(g, v);
+        return v;
+      };
+      // a formula's result as its cell shows it (an array's top-left)
+      const shown = (g: number, s: Sheet): Scalar => {
+        const v = compute(g);
+        if (isMatrix(v)) return v.get(0, 0) ?? 0;
+        return resultScalar(v, ctxAt(s, keyRow(gKey(g)), keyCol(gKey(g)))) ?? 0;
+      };
+      const valueAt = (sheetUid: number, row: number, col: number): Scalar => {
+        const k = key(row, col);
+        const g = gk(sheetUid, k);
+        if (overrides.has(g)) return overrides.get(g)!;
+        const s = this.sheet(sheetUid);
+        if (!s) return ERRORS["#REF!"];
+        const cell = s.cells.get(k);
+        if (cell?.f !== undefined && affected.has(g)) return shown(g, s);
+        if (!cell || (cell.f === undefined && cell.v === null)) {
+          // a cell an array spills into: the array, worked out again when it may change
+          const anchor = s.spillOf.get(k);
+          if (anchor !== undefined && affected.has(gk(sheetUid, anchor))) {
+            const v = compute(gk(sheetUid, anchor));
+            if (isMatrix(v)) return v.get(row - keyRow(anchor), col - keyCol(anchor)) ?? 0;
+            if (isRange(v)) return valueAt(v.sheet, v.r1 + row - keyRow(anchor), v.c1 + col - keyCol(anchor));
+          }
+        }
+        return this.value(s, row, col);
+      };
+      const ctxAt = (s: Sheet, row: number, col: number): Context => ({ ...this.context(s, row, col), value: valueAt });
+      return valueAt(trial.target.sheet, trial.target.row, trial.target.col);
+    });
   }
 
   /** What a cell's formula reads (Formulas → Trace Precedents): areas, on this sheet or another. */
@@ -1611,6 +1799,8 @@ export class Workbook {
         return this.nowValue;
       },
       random: Math.random,
+      whatIf: (inputs, trials) => this.whatIf(inputs, trials),
+      dataTable: (r, c) => sheet.dataTables.find((t) => t.area.r1 === r && t.area.c1 === c)?.area ?? null,
     };
   }
 
@@ -1654,6 +1844,8 @@ export class Workbook {
       rowLevels: sheet.rowLevels.size ? [...sheet.rowLevels] : undefined, colLevels: sheet.colLevels.size ? [...sheet.colLevels] : undefined,
       collapsedRows: sheet.collapsedRows.size ? [...sheet.collapsedRows] : undefined, collapsedCols: sheet.collapsedCols.size ? [...sheet.collapsedCols] : undefined,
       protection: sheet.protection, watches: sheet.watches.length ? sheet.watches : undefined,
+      dataTables: sheet.dataTables.length ? sheet.dataTables : undefined, scenarios: sheet.scenarios.length ? sheet.scenarios : undefined,
+      ignoredErrors: sheet.ignoredErrors.size ? [...sheet.ignoredErrors].map(([k, kinds]) => [keyRow(k), keyCol(k), kinds]) : undefined,
     };
   }
 
@@ -1694,6 +1886,9 @@ export class Workbook {
     sheet.collapsedCols = new Set(data.collapsedCols ?? []);
     sheet.protection = data.protection ? { ...data.protection, allow: { ...DEFAULT_ALLOW, ...data.protection.allow } } : undefined;
     sheet.watches = data.watches ?? [];
+    sheet.dataTables = data.dataTables ?? [];
+    sheet.scenarios = data.scenarios ?? [];
+    sheet.ignoredErrors = new Map((data.ignoredErrors ?? []).map(([r, c, kinds]) => [key(r, c), kinds]));
     sheet.boundsStale = true;
     return sheet;
   }
@@ -1889,6 +2084,9 @@ export interface SheetJSON {
   collapsedCols?: number[];
   protection?: Protection;
   watches?: { row: number; col: number }[];
+  dataTables?: { area: Area }[];
+  scenarios?: Scenario[];
+  ignoredErrors?: [number, number, ErrorKind[]][];
 }
 export interface WorkbookJSON {
   format: "flowlabs-workbook";

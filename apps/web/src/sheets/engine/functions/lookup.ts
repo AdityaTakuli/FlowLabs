@@ -534,3 +534,44 @@ define("GROUPBY", "aaavvvv", 3, 7, ([fields, values, fn, header, totals, sortBy]
 function invokeLambda(fn: LambdaValue, values: Value[], ctx: Context): Scalar {
   return toScalar(invoke(fn, [], ctx, null, values), ctx);
 }
+
+// What-If Analysis → Data Table: {=TABLE(row_input, column_input)} sits in a data table's top-left
+// result cell and works out every result, spilling them over the table. Each result is the table's
+// formula with the input cell(s) taking that row's (and column's) value, worked out without
+// changing anything. The workbook links it to the table's top row and left column (which hold its
+// formulas and input values), so it is worked out again when anything they read changes.
+define("TABLE", "a", 2, 2, ([rowIn, colIn], ctx) => {
+  const cellRef = (v: Value | undefined): RangeValue | null | undefined => (v === undefined || isMissing(v) ? null : isRange(v) && v.r1 === v.r2 && v.c1 === v.c2 ? v : undefined);
+  // an input cell that was deleted
+  if (isError(rowIn) || isError(colIn)) return ERRORS["#REF!"];
+  const rowRef = cellRef(rowIn);
+  const colRef = cellRef(colIn);
+  if (rowRef === undefined || colRef === undefined || (!rowRef && !colRef) || !ctx.whatIf) return ERRORS["#VALUE!"];
+  if (ctx.row < 1 || ctx.col < 1) return ERRORS["#REF!"];
+  // the table's size: as made (or read from Excel), else as far as its input values go
+  const area = ctx.dataTable?.(ctx.row, ctx.col);
+  let rows = area ? area.r2 - area.r1 + 1 : 0;
+  let cols = area ? area.c2 - area.c1 + 1 : 0;
+  if (!area) {
+    const filled = (r: number, c: number) => ctx.value(ctx.sheet, r, c) !== null || ctx.formula(ctx.sheet, r, c) !== null;
+    while (rows < 10_000 && filled(ctx.row + rows, ctx.col - 1)) rows++;
+    while (cols < 1000 && filled(ctx.row - 1, ctx.col + cols)) cols++;
+    if (!rows || !cols) return ERRORS["#REF!"];
+  }
+  const at = (row: number, col: number) => ({ sheet: ctx.sheet, row, col });
+  const head = (row: number, col: number) => ctx.value(ctx.sheet, row, col);
+  const inputs = [rowRef, colRef].filter((r): r is RangeValue => r !== null).map((r) => ({ sheet: r.sheet, row: r.r1, col: r.c1 }));
+  const trials: { values: Scalar[]; target: { sheet: number; row: number; col: number } }[] = [];
+  for (let i = 0; i < rows; i++)
+    for (let j = 0; j < cols; j++) {
+      const across = head(ctx.row - 1, ctx.col + j);
+      const down = head(ctx.row + i, ctx.col - 1);
+      // two inputs: the corner formula, the row input from the top row and the column input from the
+      // left column; one input in a column: the formulas along the top; in a row: down the left side
+      if (rowRef && colRef) trials.push({ values: [across, down], target: at(ctx.row - 1, ctx.col - 1) });
+      else if (colRef) trials.push({ values: [down], target: at(ctx.row - 1, ctx.col + j) });
+      else trials.push({ values: [across], target: at(ctx.row + i, ctx.col - 1) });
+    }
+  const results = ctx.whatIf(inputs, trials);
+  return new Matrix(rows, cols, results.map((v) => (v === null ? 0 : v)));
+});

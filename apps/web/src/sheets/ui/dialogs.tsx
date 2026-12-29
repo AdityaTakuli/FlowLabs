@@ -2,7 +2,7 @@
 // right-click menus of the spreadsheet.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { cellName, key, keyCol, keyRow, MAX_COLS, MAX_ROWS } from "../engine/address";
+import { type Area, cellName, key, keyCol, keyRow, MAX_COLS, MAX_ROWS } from "../engine/address";
 import type { PasteMode } from "../engine/fill";
 import { BUILTIN_FORMATS, formatValue } from "../engine/format";
 import { FUNCTIONS } from "../engine/functions";
@@ -12,6 +12,7 @@ import { Modal } from "../../components/ui";
 import { applyBorders, applyStyle, shiftSelection, sortArea, usedAreas } from "./commands";
 import { PALETTE } from "./Toolbar";
 import { ProtectDialog } from "./tools";
+import { ErrorChecking, EvaluateFormula, GoToSpecial } from "./checking";
 import type { Selection } from "./render";
 
 export type DialogState =
@@ -24,7 +25,10 @@ export type DialogState =
   | { kind: "link" }
   | { kind: "note" }
   | { kind: "size"; axis: "rows" | "cols" }
-  | { kind: "names" };
+  | { kind: "names" }
+  | { kind: "evaluate"; row: number; col: number }
+  | { kind: "errors" }
+  | { kind: "special" };
 
 export type MenuState = { x: number; y: number; kind: "cells" | "rows" | "cols" | "tab"; sheet?: number };
 
@@ -164,8 +168,11 @@ export function ContextMenu({ menu, wb, sheet, sel, onClose, onDialog, onCopy, o
 
 // ------------------------------------------------------------------------------- dialogs
 
-export function Dialogs({ dialog, wb, sheet, sel, onClose, onFound, onGoTo, onInsertFunction, run, notify }: {
+export function Dialogs({ dialog, wb, sheet, sel, onClose, onFound, onGoTo, onInsertFunction, run, notify, onDialog, onSelectAreas }: {
   dialog: DialogState;
+  onDialog: (d: DialogState) => void;
+  /** Select these cells (the first one active), scrolled into view. */
+  onSelectAreas: (areas: Area[]) => void;
   wb: Workbook;
   sheet: Sheet;
   sel: Selection;
@@ -184,7 +191,17 @@ export function Dialogs({ dialog, wb, sheet, sel, onClose, onFound, onGoTo, onIn
     case "find":
       return <FindReplace wb={wb} sheet={sheet} sel={sel} replace={dialog.replace} onClose={onClose} onFound={onFound} run={run} />;
     case "goto":
-      return <GoTo wb={wb} onClose={onClose} onGoTo={onGoTo} />;
+      return <GoTo wb={wb} onClose={onClose} onGoTo={onGoTo} onSpecial={() => onDialog({ kind: "special" })} />;
+    case "special":
+      return <GoToSpecial wb={wb} sheet={sheet} sel={sel} notify={notify} onSelect={onSelectAreas} onClose={onClose} />;
+    case "evaluate":
+      return <EvaluateFormula key={`${dialog.row}:${dialog.col}`} wb={wb} sheet={sheet} row={dialog.row} col={dialog.col} onClose={onClose} />;
+    case "errors":
+      return (
+        <ErrorChecking wb={wb} sheet={sheet} sel={sel} run={run} notify={notify} onClose={onClose}
+          onSelect={(row, col) => onSelectAreas([{ r1: row, c1: col, r2: row, c2: col }])}
+          onEvaluate={(row, col) => onDialog({ kind: "evaluate", row, col })} />
+      );
     case "function":
       return <InsertFunction onClose={onClose} onPick={onInsertFunction} />;
     case "shift":
@@ -475,7 +492,7 @@ function FindReplace({ wb, sheet, sel, replace, onClose, onFound, run }: { wb: W
   );
 }
 
-function GoTo({ wb, onClose, onGoTo }: { wb: Workbook; onClose: () => void; onGoTo: (t: string) => void }) {
+function GoTo({ wb, onClose, onGoTo, onSpecial }: { wb: Workbook; onClose: () => void; onGoTo: (t: string) => void; onSpecial: () => void }) {
   const [text, setText] = useState("");
   return (
     <Modal
@@ -483,6 +500,7 @@ function GoTo({ wb, onClose, onGoTo }: { wb: Workbook; onClose: () => void; onGo
       onClose={onClose}
       footer={
         <>
+          <button onClick={onSpecial}>Special…</button>
           <span className="spacer" />
           <button onClick={onClose}>Cancel</button>
           <button className="primary" disabled={!text.trim()} onClick={() => { onGoTo(text); onClose(); }}>Go</button>
