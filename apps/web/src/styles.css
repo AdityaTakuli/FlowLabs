@@ -1352,6 +1352,25 @@ kbd { font-family: var(--font); font-size: 0.82em; font-weight: 600; background:
 .sheet-chart.selected { outline: 2px solid var(--sh-accent); }
 .sheet-chart-grip { position: absolute; right: 2px; bottom: 2px; width: 12px; height: 12px; border-right: 2px solid var(--sh-accent); border-bottom: 2px solid var(--sh-accent); cursor: nwse-resize; }
 .sheet-chart svg, .sheet-chart-preview svg { display: block; }
+/* Format Painter: a cell cross with a brush */
+.sheet-grid.painting .sheet-scroller { cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M2 9h8M6 5v8' stroke='white' stroke-width='4.5' stroke-linecap='square'/%3E%3Cpath d='M2 9h8M6 5v8' stroke='black' stroke-width='2' stroke-linecap='square'/%3E%3Cpath d='M13 2.5h8v5h-8zM17 7.5v3.5h-1.5v9.5h3v-9.5H17' fill='black' stroke='white' stroke-width='1.2' stroke-linejoin='round'/%3E%3C/svg%3E") 6 9, copy; }
+.sheet-tab-lock { display: inline-flex; vertical-align: -1px; margin-right: 5px; color: var(--text-faint); }
+.sheet-check-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 2px 12px; max-height: 190px; overflow: auto; border: 1px solid var(--rule); border-radius: 8px; padding: 6px 10px; }
+.sheet-check-list.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.sheet-check-list label { min-height: 26px; gap: 6px; }
+.sheet-error { color: var(--red); margin: 8px 0 0; }
+/* Formulas → Watch Window, docked under the grid */
+.sheet-watch { flex: none; border-top: 1px solid var(--rule); background: var(--sheet); display: flex; flex-direction: column; max-height: 190px; font-size: 13px; }
+.sheet-watch header { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--rule); }
+.sheet-watch header strong { font-size: 12px; margin-right: 6px; }
+.sheet-watch-body { overflow: auto; }
+.sheet-watch table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.sheet-watch th { text-align: left; font-weight: 500; font-size: 11px; color: var(--text-faint); padding: 4px 10px; position: sticky; top: 0; background: var(--sheet); }
+.sheet-watch td { padding: 3px 10px; border-top: 1px solid var(--rule); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sheet-watch tbody tr { cursor: default; }
+.sheet-watch tbody tr:hover { background: var(--sheet-2); }
+.sheet-watch tbody tr.on { background: var(--sh-accent-soft, var(--sheet-3)); }
+.sheet-watch-empty { margin: 0; padding: 10px; }
 .sheet-picture { position: absolute; z-index: 4; cursor: move; touch-action: none; }
 .sheet-picture img { display: block; width: 100%; height: 100%; object-fit: fill; user-select: none; pointer-events: none; }
 .sheet-picture.selected { outline: 2px solid var(--sh-accent); outline-offset: 1px; }

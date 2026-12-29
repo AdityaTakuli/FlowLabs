@@ -11,10 +11,12 @@ import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, type Sheet, type Style, type Wor
 import { Modal } from "../../components/ui";
 import { applyBorders, applyStyle, shiftSelection, sortArea, usedAreas } from "./commands";
 import { PALETTE } from "./Toolbar";
+import { ProtectDialog } from "./tools";
 import type { Selection } from "./render";
 
 export type DialogState =
-  | { kind: "format"; tab?: "number" | "alignment" | "font" | "border" | "fill" }
+  | { kind: "format"; tab?: "number" | "alignment" | "font" | "border" | "fill" | "protection" }
+  | { kind: "protect" }
   | { kind: "find"; replace: boolean }
   | { kind: "goto" }
   | { kind: "function" }
@@ -28,7 +30,7 @@ export type MenuState = { x: number; y: number; kind: "cells" | "rows" | "cols" 
 
 // ------------------------------------------------------------------------------ context menus
 
-export function ContextMenu({ menu, wb, sheet, sel, onClose, onDialog, onCopy, onPaste, onRename, onSwitch, run }: {
+export function ContextMenu({ menu, wb, sheet, sel, onClose, onDialog, onCopy, onPaste, onRename, onSwitch, onUnprotect, run }: {
   menu: MenuState;
   wb: Workbook;
   sheet: Sheet;
@@ -39,6 +41,8 @@ export function ContextMenu({ menu, wb, sheet, sel, onClose, onDialog, onCopy, o
   onPaste: (mode: PasteMode) => void;
   onRename: (uid: number) => void;
   onSwitch: (uid: number) => void;
+  /** Unprotect the current sheet (asking for its password, if it has one). */
+  onUnprotect: () => void;
   run: (fn: () => void) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -86,6 +90,7 @@ export function ContextMenu({ menu, wb, sheet, sel, onClose, onDialog, onCopy, o
               if (next) onSwitch(next.uid);
             }
           }],
+          [target.protection ? "Unprotect sheet…" : "Protect sheet…", () => (target.protection ? onUnprotect() : onDialog({ kind: "protect" }))],
           "-",
           ["Move left", () => wb.transact("Move sheet", () => wb.moveSheet(target, Math.max(0, wb.sheets.indexOf(target) - 1))), wb.sheets.indexOf(target) === 0],
           ["Move right", () => wb.transact("Move sheet", () => wb.moveSheet(target, wb.sheets.indexOf(target) + 1)), wb.sheets.indexOf(target) === wb.sheets.length - 1],
@@ -159,7 +164,7 @@ export function ContextMenu({ menu, wb, sheet, sel, onClose, onDialog, onCopy, o
 
 // ------------------------------------------------------------------------------- dialogs
 
-export function Dialogs({ dialog, wb, sheet, sel, onClose, onFound, onGoTo, onInsertFunction, run }: {
+export function Dialogs({ dialog, wb, sheet, sel, onClose, onFound, onGoTo, onInsertFunction, run, notify }: {
   dialog: DialogState;
   wb: Workbook;
   sheet: Sheet;
@@ -169,8 +174,11 @@ export function Dialogs({ dialog, wb, sheet, sel, onClose, onFound, onGoTo, onIn
   onGoTo: (text: string) => void;
   onInsertFunction: (name: string) => void;
   run: (fn: () => void) => void;
+  notify: (m: string, level?: "info" | "ok" | "error") => void;
 }) {
   switch (dialog.kind) {
+    case "protect":
+      return <ProtectDialog wb={wb} sheet={sheet} onClose={onClose} run={run} notify={notify} />;
     case "format":
       return <FormatCells wb={wb} sheet={sheet} sel={sel} onClose={onClose} run={run} tab={dialog.tab} />;
     case "find":
@@ -205,9 +213,14 @@ function FormatCells({ wb, sheet, sel, onClose, run, tab: initial }: { wb: Workb
   const apply = () => {
     run(() => {
       wb.transact("Format cells", () => {
-        const { top: _t, bottom: _b, left: _l, right: _r, ...rest } = style;
-        void _t; void _b; void _l; void _r;
-        applyStyle(wb, sheet, sel, (s) => ({ ...s, ...rest, format: rest.format }));
+        // only what was changed here: the other cells keep their own fonts, locks and the rest
+        const changed: Partial<Style> = {};
+        const keys = new Set([...Object.keys(start), ...Object.keys(style)] as (keyof Style)[]);
+        for (const k of keys) {
+          if (k === "top" || k === "bottom" || k === "left" || k === "right") continue;
+          if (JSON.stringify(style[k]) !== JSON.stringify(start[k])) (changed as Record<string, unknown>)[k] = style[k];
+        }
+        if (Object.keys(changed).length) applyStyle(wb, sheet, sel, (s) => ({ ...s, ...changed }));
         if (border) applyBorders(wb, sheet, sel, border as never, style.top?.color);
       });
     });
@@ -227,7 +240,7 @@ function FormatCells({ wb, sheet, sel, onClose, run, tab: initial }: { wb: Workb
       }
     >
       <div className="segmented sheet-format-tabs" role="tablist">
-        {["number", "alignment", "font", "border", "fill"].map((t) => (
+        {["number", "alignment", "font", "border", "fill", "protection"].map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
             {t[0]!.toUpperCase() + t.slice(1)}
           </button>
@@ -323,6 +336,20 @@ function FormatCells({ wb, sheet, sel, onClose, run, tab: initial }: { wb: Workb
         <div className="field">
           <label>Background</label>
           <ColorRow value={style.fill} onPick={(c) => setStyle({ ...style, fill: c })} none="No fill" />
+        </div>
+      )}
+      {tab === "protection" && (
+        <div className="sheet-format-grid">
+          <label className="row small">
+            <input type="checkbox" disabled={Boolean(sheet.protection)} checked={!style.unlocked} onChange={(e) => setStyle({ ...style, unlocked: e.target.checked ? undefined : true })} /> Locked
+          </label>
+          <label className="row small">
+            <input type="checkbox" disabled={Boolean(sheet.protection)} checked={Boolean(style.hideFormula)} onChange={(e) => setStyle({ ...style, hideFormula: e.target.checked || undefined })} /> Hide the formula
+          </label>
+          <p className="faint small" style={{ gridColumn: "1 / -1", margin: 0 }}>
+            These matter once the sheet is protected (right-click its tab → Protect sheet): locked cells can't change, and hidden formulas don't show in the formula bar.
+            {sheet.protection ? " This sheet is protected now: unprotect it to change these." : ""}
+          </p>
         </div>
       )}
     </Modal>

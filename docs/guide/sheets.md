@@ -90,6 +90,12 @@ Shortcuts: **Ctrl+B/I/U**, **Ctrl+5** (strikethrough), **Ctrl+Shift+$** (currenc
 (percent), **!** (number), **#** (date), **@** (time), **^** (scientific), **~** (General),
 **Ctrl+Shift+&** (outline border), **Ctrl+Shift+_** (no borders). **F4** repeats the last format.
 
+**Format Painter** (the brush beside the clipboard menu) gives other cells the look of the selected
+ones: click it, then select the cells to paint. Double-click it to paint several places, and press
+**Esc** when done. It copies fonts, fills, borders, number formats, merged cells and conditional
+formats (and the widths or heights of whole columns or rows), repeating the pattern over a bigger
+selection. Values and formulas stay as they are.
+
 Rows and columns: drag a header's edge to resize, double-click it to fit the contents. Freeze the
 top rows or first columns from the rows-and-columns menu. **Ctrl+9** and **Ctrl+0** hide rows and
 columns; **Ctrl+Shift+9** and **Ctrl+Shift+0** show them again.
@@ -140,6 +146,12 @@ From the **Data** menu:
   below the group (the column just right of it) collapses it, + shows it again. Groups go seven
   levels deep: the numbered buttons in the top-left corner show only level 1, 2 and so on, and the
   last shows everything. **Data → Clear outline** removes the groups.
+- **Subtotal** (**Data → Subtotal…**): click in a list sorted by a column (say Region), choose that
+  column, a function (Sum, Count, Average, Max, Min…) and the columns to total. FlowLabs adds a row
+  under each region (`East Total`, with `=SUBTOTAL(9,C2:C4)`), a grand total under the list, and
+  groups the rows: the corner's **2** shows only the totals, **1** only the grand total. Run it
+  again on another column with **Replace current subtotals** unticked to put subtotals inside the
+  ones there; **Remove all** takes them out again.
 - **Goal Seek** (**Data → Goal Seek…**): the number for one cell that makes a formula give the
   value you want. Say B4 holds `=-PMT(B3/12,B2,B1)`: set B4 to 500 by changing B3, and Goal Seek
   finds the rate that makes the payment 500. It shows what it found, and **Keep it** puts it in the
@@ -161,18 +173,44 @@ the values themselves with data bars, colour scales and icon sets. **Manage rule
 
 - **Ctrl+F** finds and **Ctrl+H** replaces, in values or formulas, on one sheet or all.
 - **Ctrl+G** (or **F5**) goes to a cell, range or name.
-- **Ctrl+`** shows formulas instead of values; **Ctrl+[** jumps to the first cell a formula uses.
+- **Ctrl+`** shows formulas instead of values.
+- **Formulas → Trace precedents** draws arrows from the cells a formula reads to it (a range gets a
+  box; red arrows come from cells showing an error, dashed ones from another sheet). **Trace
+  dependents** draws arrows to the formulas that read the cell. Each click goes one level further;
+  **Remove arrows** clears them, and so does any change. **Ctrl+[** selects the cells a formula
+  reads and **Ctrl+]** the formulas that read the cell.
+- **Formulas → Watch Window** keeps some cells in view, with their values and formulas, while you
+  work elsewhere: select cells and choose **Add watch**; double-click one to go to it.
 - Notes: **Shift+F2**. A red corner marks a cell with a note.
 - The bar at the bottom shows the sum, average and count of the selected cells.
 - **Ctrl+P** prints the sheet.
+
+## Protect a sheet
+
+Right-click a sheet's tab and choose **Protect sheet…** (or use the rows-and-columns menu). While a
+sheet is protected, its locked cells can't change. Every cell is locked until you unlock it: select
+the cells people should fill in and choose **Unlock cells** (or **Format cells → Protection**)
+before protecting the sheet. On a protected sheet, **Tab** goes from one unlocked cell to the next,
+like a form. **Hide the formula** keeps a cell's formula out of the formula bar.
+
+When you protect a sheet you choose what everyone may still do: select locked cells, format cells,
+columns or rows, insert or delete rows and columns, sort, filter, use PivotTables, and move charts,
+pictures and slicers. A password is optional; without it anyone can unprotect the sheet. It is kept
+as Excel keeps it (a salted SHA-512 hash), so Excel and LibreOffice open protected sheets from
+FlowLabs, and FlowLabs opens theirs: old-style passwords, SHA-1, SHA-256 and SHA-384 ones too, and
+forms whose input columns or rows were unlocked as a whole. Cells can't be locked or unlocked while
+the sheet is protected, even when formatting is allowed, and a PivotTable on a protected sheet can
+change (with **Use PivotTables**) but not grow over locked cells. Protection stops changes made by
+mistake; it is not encryption, and a lost password can't be found again.
 
 ## Excel and CSV files
 
 **File → Download as Excel** saves an `.xlsx` that Excel, Google Sheets, Numbers and LibreOffice
 open: values, formulas, number formats, fonts, fills, borders, alignment, merged cells, column
 widths, row heights, frozen panes, filters (with the values they keep), tables, data validation,
-conditional formatting, names, charts, sparklines, table slicers, pictures and grouped rows and
-columns. Charts in the file keep their
+conditional formatting, names, charts, sparklines, table slicers, pictures, grouped rows and
+columns, subtotals, protected sheets (with locked and hidden cells) and watched cells. Charts in the
+file keep their
 place, data and title, and carry their numbers too, so programs that do not recalculate show them.
 PivotTables are saved as the values they show, so their slicers are not saved. **Download this
 sheet as .csv** saves the values as they show.
@@ -222,6 +260,8 @@ rows, its last row and the cells you select. See
 | Ctrl+;, Ctrl+Shift+; | Today's date, the time now |
 | Alt+= | AutoSum |
 | Shift+Alt+→, Shift+Alt+← | Group, ungroup the selected rows (or columns) |
+| Ctrl+[, Ctrl+] | Select the cells a formula reads, the formulas that read the cell |
+| Tab (on a protected sheet) | The next unlocked cell |
 | Shift+F3 | Insert a function |
 | Ctrl+F3 | Names |
 | Shift+F10 | The right-click menu |

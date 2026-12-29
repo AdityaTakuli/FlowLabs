@@ -6,6 +6,7 @@ import type { PasteMode } from "../engine/fill";
 import { BUILTIN_FORMATS, changeDecimals } from "../engine/format";
 import { sparklineAt } from "../engine/sparklines";
 import { clearOutline, groupLines, ungroupLines } from "../engine/outline";
+import { setLocked } from "../engine/protect";
 import type { Sheet, Style, Workbook } from "../engine/workbook";
 import { applyBorders, applyStyle, shiftSelection, toggleStyle, type BorderKind } from "./commands";
 import type { DialogState } from "./dialogs";
@@ -47,9 +48,9 @@ function Pop({ open, onClose, children, align = "left" }: { open: boolean; onClo
   );
 }
 
-function Tool({ icon, label, onClick, active, disabled, children }: { icon?: SheetIconName; label: string; onClick?: () => void; active?: boolean; disabled?: boolean; children?: ReactNode }) {
+function Tool({ icon, label, onClick, onDoubleClick, active, disabled, children }: { icon?: SheetIconName; label: string; onClick?: () => void; onDoubleClick?: () => void; active?: boolean; disabled?: boolean; children?: ReactNode }) {
   return (
-    <button className={`sheet-tool ${active ? "on" : ""}`} onClick={onClick} title={label} aria-label={label} aria-pressed={active} disabled={disabled} onMouseDown={(e) => e.preventDefault()}>
+    <button className={`sheet-tool ${active ? "on" : ""}`} onClick={onClick} onDoubleClick={onDoubleClick} title={label} aria-label={label} aria-pressed={active} disabled={disabled} onMouseDown={(e) => e.preventDefault()}>
       {icon && <SheetIcon name={icon} />}
       {children}
     </button>
@@ -101,9 +102,20 @@ function Menu({ label, icon, text, children, wide }: { label: string; icon?: She
   );
 }
 
+export type TraceCommand = "precedents" | "dependents" | "clear" | "select-precedents" | "select-dependents";
+
 export function Toolbar({
   wb, sheet, sel, onDialog, showFormulas, setShowFormulas, onAutoSum, onSort, run, onPaste, onCopy, onData, onFilter, onFlashFill, onCircle,
+  painter, onPainter, onTrace, tracing, watchOpen, onWatch, onUnprotect,
 }: {
+  /** Format Painter: off, on for one paint, or kept on (double-click). */
+  painter: "off" | "once" | "sticky";
+  onPainter: (sticky: boolean) => void;
+  onTrace: (what: TraceCommand) => void;
+  tracing: boolean;
+  watchOpen: boolean;
+  onWatch: () => void;
+  onUnprotect: () => void;
   onData: (d: DataDialog) => void;
   onFilter: () => void;
   onFlashFill: () => void;
@@ -152,6 +164,13 @@ export function Toolbar({
             </>
           )}
         </Menu>
+        <Tool
+          icon="painter"
+          label={painter === "off" ? "Format Painter: give other cells this look (double-click to paint many)" : "Format Painter is on: select the cells to paint (Esc stops it)"}
+          active={painter !== "off"}
+          onClick={() => onPainter(false)}
+          onDoubleClick={() => onPainter(true)}
+        />
       </div>
       <div className="sheet-group">
         <select className="sheet-select font" value={st.font ?? ""} onChange={(e) => set({ font: e.target.value || undefined }, "Font")} aria-label="Font" title="Font">
@@ -275,6 +294,7 @@ export function Toolbar({
                   </>
                 );
               })()}
+              <button onClick={() => { onData({ kind: "subtotal" }); close(); }}>Subtotal…</button>
               <button onClick={() => { onData({ kind: "goalseek" }); close(); }}>Goal Seek…</button>
               <div className="sheet-pop-sep" />
               <button onClick={() => { onData({ kind: "split" }); close(); }}>Text to columns…</button>
@@ -283,6 +303,24 @@ export function Toolbar({
               <div className="sheet-pop-sep" />
               <button onClick={() => { onData({ kind: "validation" }); close(); }}>Data validation…</button>
               <button onClick={() => { onCircle(); close(); }}>Circle invalid data</button>
+            </>
+          )}
+        </Menu>
+        <Menu label="Formulas" text="Formulas">
+          {(close) => (
+            <>
+              <button onClick={() => { onTrace("precedents"); close(); }}>Trace precedents</button>
+              <button onClick={() => { onTrace("dependents"); close(); }}>Trace dependents</button>
+              <button disabled={!tracing} onClick={() => { onTrace("clear"); close(); }}>Remove arrows</button>
+              <div className="sheet-pop-sep" />
+              <button onClick={() => { onTrace("select-precedents"); close(); }}>Select precedents <kbd>Ctrl [</kbd></button>
+              <button onClick={() => { onTrace("select-dependents"); close(); }}>Select dependents <kbd>Ctrl ]</kbd></button>
+              <div className="sheet-pop-sep" />
+              <button onClick={() => { onWatch(); close(); }}>{watchOpen ? "Close the Watch Window" : "Watch Window"}</button>
+              <button onClick={() => { setShowFormulas(!showFormulas); close(); }}>{showFormulas ? "Show values" : "Show formulas"} <kbd>Ctrl `</kbd></button>
+              <div className="sheet-pop-sep" />
+              <button onClick={() => { onDialog({ kind: "function" }); close(); }}>Insert function…</button>
+              <button onClick={() => { onDialog({ kind: "names" }); close(); }}>Names…</button>
             </>
           )}
         </Menu>
@@ -350,6 +388,9 @@ export function Toolbar({
               <button onClick={() => { onDialog({ kind: "size", axis: "rows" }); close(); }}>Row height…</button>
               <button onClick={() => { run(() => wb.transact("Show gridlines", () => wb.setSheetProp(sheet, "showGrid", !sheet.showGrid))); close(); }}>{sheet.showGrid ? "Hide gridlines" : "Show gridlines"}</button>
               <button onClick={() => { onDialog({ kind: "format" }); close(); }}>Format cells… <kbd>Ctrl 1</kbd></button>
+              <div className="sheet-pop-sep" />
+              <button disabled={Boolean(sheet.protection)} onClick={() => { run(() => setLocked(wb, sheet, sel.ranges, Boolean(st.unlocked))); close(); }}>{st.unlocked ? "Lock cells" : "Unlock cells"}</button>
+              <button onClick={() => { if (sheet.protection) onUnprotect(); else onDialog({ kind: "protect" }); close(); }}>{sheet.protection ? "Unprotect sheet…" : "Protect sheet…"}</button>
             </>
           )}
         </Menu>

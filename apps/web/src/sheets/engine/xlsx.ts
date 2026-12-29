@@ -1,11 +1,11 @@
 // Excel files: .xlsx (Office Open XML, ECMA-376) read and written from scratch, and CSV.
-import { type Area, cellName, colIndex, key, keyCol, keyRow, parseArea } from "./address";
+import { type Area, cellName, colIndex, key, keyCol, keyRow, MAX_COLS, MAX_ROWS, parseArea } from "./address";
 import { parseDate } from "./dates";
 import { XLSX_BUILTIN, formatValue, isDateFormat } from "./format";
 import { plainName, shiftFormula, tokenize } from "./parser";
 import { CellError, parseNumber } from "./values";
 import { escapeXml, kid, kids, parseXml, textOf, unzip, zip, type XmlNode } from "./zip";
-import type { AutoFilter, BorderEdge, CellJSON, Conditional, FilterSpec, SheetJSON, Style, TableDef, Validation, Workbook, WorkbookJSON } from "./workbook";
+import { DEFAULT_ALLOW, type AutoFilter, type BorderEdge, type CellJSON, type Conditional, type FilterSpec, type Protection, type ProtectionAllow, type SheetJSON, type Style, type TableDef, type Validation, type Workbook, type WorkbookJSON } from "./workbook";
 import { uid } from "./features";
 import { readSheetCharts, writeSheetCharts } from "./xlsxCharts";
 import { readSparklines, sparklinesXml } from "./xlsxSparklines";
@@ -176,6 +176,9 @@ function readStyles(xml: string | null, theme: string[]): { styles: Style[]; dxf
       if (al.attrs.indent) st.indent = Number(al.attrs.indent);
     }
     if (a.quotePrefix === "1") st.quote = true;
+    const prot = kid(xf, "protection");
+    if (prot?.attrs.locked === "0" || prot?.attrs.locked === "false") st.unlocked = true;
+    if (prot?.attrs.hidden === "1" || prot?.attrs.hidden === "true") st.hideFormula = true;
     return st;
   });
   const dxfs = kids(kid(root, "dxfs"), "dxf").map((d) => {
@@ -225,6 +228,63 @@ function filterColumns(node: XmlNode | undefined, area: Area): Record<number, Fi
 
 /** Rows a filter hides are saved as hidden rows. Those failing one of its lists of values are the
  * filter's (it shows them again when cleared); other hidden rows stay hidden rows. */
+/**
+ * A column (or row) unlocked as a whole, as in a form made in Excel: its empty cells are unlocked
+ * too. FlowLabs keeps locks on cells, so they get cells of their own, as far as the sheet is used
+ * and a little past it (as Format cells does for whole columns), up to 200,000 of them.
+ */
+function openEmptyCells(cells: [number, number, CellJSON][], styles: Style[], colStyle: Map<number, number>, rowStyle: Map<number, number>) {
+  const flags = (xf: number | undefined) => {
+    const st = xf === undefined ? undefined : styles[xf];
+    return { unlocked: st?.unlocked, hideFormula: st?.hideFormula };
+  };
+  const open = (xf: number | undefined) => {
+    const f = flags(xf);
+    return Boolean(f.unlocked || f.hideFormula);
+  };
+  const cols = [...colStyle].filter(([, xf]) => open(xf)).map(([c]) => c);
+  const rows = [...rowStyle].filter(([, xf]) => open(xf)).map(([r]) => r);
+  if (!cols.length && !rows.length) return;
+  const taken = new Set(cells.map(([r, c]) => r * 16384 + c));
+  let usedRows = 0;
+  let usedCols = 0;
+  for (const [r, c] of cells) {
+    usedRows = Math.max(usedRows, r + 1);
+    usedCols = Math.max(usedCols, c + 1);
+  }
+  const lastRow = Math.min(MAX_ROWS - 1, Math.max(usedRows, ...rows.map((r) => r + 1)) + 2000);
+  const lastCol = Math.min(MAX_COLS - 1, Math.max(usedCols, ...cols.map((c) => c + 1)) + 200);
+  // one style per lock and hide pair, added to the file's styles
+  const made = new Map<string, number>();
+  const styleFor = (xf: number) => {
+    const f = flags(xf);
+    const id = `${f.unlocked ? 1 : 0}${f.hideFormula ? 1 : 0}`;
+    let at = made.get(id);
+    if (at === undefined) {
+      at = styles.length;
+      styles.push({ ...(f.unlocked ? { unlocked: true } : {}), ...(f.hideFormula ? { hideFormula: true } : {}) });
+      made.set(id, at);
+    }
+    return at;
+  };
+  let budget = 200_000;
+  const add = (r: number, c: number) => {
+    const k = r * 16384 + c;
+    if (taken.has(k) || budget <= 0) return;
+    // a row's own style comes before its column's, as in Excel
+    const xf = rowStyle.get(r) ?? colStyle.get(c);
+    if (!open(xf)) return;
+    taken.add(k);
+    budget--;
+    cells.push([r, c, { s: styleFor(xf!) }]);
+  };
+  const wholeRows = new Set(rows);
+  for (let r = 0; r <= lastRow && budget > 0; r++) {
+    if (wholeRows.has(r)) for (let c = 0; c <= lastCol; c++) add(r, c);
+    else for (const c of cols) add(r, c);
+  }
+}
+
 function adoptFilterRows(json: SheetJSON, styles: Style[], cached: Map<string, string | number>) {
   const f = json.filter;
   const lists = f ? Object.entries(f.columns).filter(([, spec]) => spec.values) : [];
@@ -313,10 +373,14 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
     const hiddenCols: number[] = [];
     const colLevels: [number, number][] = [];
     const collapsedCols: number[] = [];
+    // whole columns' and rows' own styles: FlowLabs keeps only whether their empty cells are locked
+    const colStyle = new Map<number, number>();
+    const rowStyle = new Map<number, number>();
     for (const col of kids(kid(root, "cols"), "col")) {
       const min = Number(col.attrs.min) - 1;
       const max = Math.min(Number(col.attrs.max) - 1, min + 2000);
       for (let c = min; c <= max; c++) {
+        if (col.attrs.style) colStyle.set(c, Number(col.attrs.style));
         if (col.attrs.width && (col.attrs.customWidth === "1" || col.attrs.customWidth === "true" || true)) widths.push([c, colPx(Number(col.attrs.width))]);
         if (col.attrs.hidden === "1" || col.attrs.hidden === "true") hiddenCols.push(c);
         if (Number(col.attrs.outlineLevel ?? 0) > 0) colLevels.push([c, Math.min(7, Number(col.attrs.outlineLevel))]);
@@ -349,6 +413,7 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
       if (row.attrs.hidden === "1" || row.attrs.hidden === "true") hiddenRows.push(r);
       if (Number(row.attrs.outlineLevel ?? 0) > 0) rowLevels.push([r, Math.min(7, Number(row.attrs.outlineLevel))]);
       if (row.attrs.collapsed === "1" || row.attrs.collapsed === "true") collapsedRows.push(r);
+      if ((row.attrs.customFormat === "1" || row.attrs.customFormat === "true") && row.attrs.s) rowStyle.set(r, Number(row.attrs.s));
       let nextCol = 0;
       for (const c of kids(row, "c")) {
         const ref = c.attrs.r;
@@ -402,6 +467,7 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
       }
     }
     void dateStyle;
+    openEmptyCells(cells, styles, colStyle, rowStyle);
     // cells an array formula spills into are its results, not values of their own
     json.cells = arrays.length
       ? cells.filter(([r, c, cell]) => cell.f !== undefined || !arrays.some((a) => r >= a.r1 && r <= a.r2 && c >= a.c1 && c <= a.c2 && !(r === a.r1 && c === a.c1)))
@@ -415,6 +481,13 @@ export async function readXlsx(bytes: Uint8Array): Promise<WorkbookJSON> {
     if (collapsedRows.length) json.collapsedRows = before(outlinePr?.attrs.summaryBelow) ? summariesAfter(rowLevels, collapsedRows) : collapsedRows;
     if (json.colLevels && json.collapsedCols && before(outlinePr?.attrs.summaryRight)) json.collapsedCols = summariesAfter(json.colLevels, json.collapsedCols);
     json.merges = kids(kid(root, "mergeCells"), "mergeCell").flatMap((m) => sqref(m.attrs.ref));
+    const protection = readProtection(kid(root, "sheetProtection"));
+    if (protection) json.protection = protection;
+    const watches = kids(kid(root, "cellWatches"), "cellWatch").flatMap((w) => {
+      const a = w.attrs.r ? parseArea(w.attrs.r) : null;
+      return a ? [{ row: a.r1, col: a.c1 }] : [];
+    });
+    if (watches.length) json.watches = watches;
     const filter = kid(root, "autoFilter");
     if (filter?.attrs.ref) {
       const area = parseArea(filter.attrs.ref);
@@ -602,7 +675,8 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
       }
     }
     const align = st.h || st.v || st.wrap || st.indent ? `<alignment${st.h ? ` horizontal="${st.h}"` : ""}${st.v ? ` vertical="${st.v === "middle" ? "center" : st.v}"` : ""}${st.wrap ? ' wrapText="1"' : ""}${st.indent ? ` indent="${st.indent}"` : ""}/>` : "";
-    xfs.push(`<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${fillId}" borderId="${borderId}" xfId="0"${numFmtId ? ' applyNumberFormat="1"' : ""}${fontId ? ' applyFont="1"' : ""}${fillId ? ' applyFill="1"' : ""}${borderId ? ' applyBorder="1"' : ""}${align ? ' applyAlignment="1"' : ""}${st.quote ? ' quotePrefix="1"' : ""}>${align}</xf>`);
+    const prot = st.unlocked || st.hideFormula ? `<protection${st.unlocked ? ' locked="0"' : ""}${st.hideFormula ? ' hidden="1"' : ""}/>` : "";
+    xfs.push(`<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${fillId}" borderId="${borderId}" xfId="0"${numFmtId ? ' applyNumberFormat="1"' : ""}${fontId ? ' applyFont="1"' : ""}${fillId ? ' applyFill="1"' : ""}${borderId ? ' applyBorder="1"' : ""}${align ? ' applyAlignment="1"' : ""}${prot ? ' applyProtection="1"' : ""}${st.quote ? ' quotePrefix="1"' : ""}>${align}${prot}</xf>`);
     found = xfs.length - 1;
     xfFor.set(id, found);
     return found;
@@ -794,7 +868,7 @@ export async function writeXlsx(wb: Workbook): Promise<Uint8Array> {
     }
     sheetFiles.push([
       `xl/worksheets/sheet${index + 1}.xml`,
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="${dimension}"/>${views}<sheetFormatPr defaultRowHeight="18" defaultColWidth="${colChars(96).toFixed(2)}"${outlineRows ? ` outlineLevelRow="${outlineRows}"` : ""}${outlineCols ? ` outlineLevelCol="${outlineCols}"` : ""}/>${colXml}<sheetData>${rowXml.join("")}</sheetData>${filter}${merges}${cfXml}${dvXml}${drawingXml}${parts}${(() => {
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="${dimension}"/>${views}<sheetFormatPr defaultRowHeight="18" defaultColWidth="${colChars(96).toFixed(2)}"${outlineRows ? ` outlineLevelRow="${outlineRows}"` : ""}${outlineCols ? ` outlineLevelCol="${outlineCols}"` : ""}/>${colXml}<sheetData>${rowXml.join("")}</sheetData>${sheet.protection ? protectionXml(sheet.protection) : ""}${filter}${merges}${cfXml}${dvXml}${sheet.watches.length ? `<cellWatches>${sheet.watches.map((w) => `<cellWatch r="${cellName(w.row, w.col)}"/>`).join("")}</cellWatches>` : ""}${drawingXml}${parts}${(() => {
         const ext = sparklinesXml(wb, sheet) + slicerExt;
         return ext ? `<extLst>${ext}</extLst>` : "";
       })()}</worksheet>`,
@@ -922,3 +996,39 @@ export function csvWorkbook(name: string, text: string): WorkbookJSON {
   return { format: "flowlabs-workbook", version: 1, sheets: [csvSheet(name, parseCsv(text))], styles: [{}, { format: "yyyy-mm-dd" }], names: [] };
 }
 
+
+// --------------------------------------------------------------------------- protection
+
+/** sheetProtection's flags: these say what is *protected* (1: people can't), so "allowed" is the opposite;
+ * `objects`, `scenarios` and the two select flags are off unless set, the others on. */
+const PROTECTION_FLAGS: [string, keyof ProtectionAllow, boolean][] = [
+  ["objects", "objects", false], ["formatCells", "formatCells", true], ["formatColumns", "formatColumns", true], ["formatRows", "formatRows", true],
+  ["insertColumns", "insertColumns", true], ["insertRows", "insertRows", true], ["insertHyperlinks", "insertLinks", true], ["deleteColumns", "deleteColumns", true],
+  ["deleteRows", "deleteRows", true], ["selectLockedCells", "selectLocked", false], ["sort", "sort", true], ["autoFilter", "autoFilter", true],
+  ["pivotTables", "pivotTables", true], ["selectUnlockedCells", "selectUnlocked", false],
+];
+
+function readProtection(node: XmlNode | undefined): Protection | undefined {
+  const a = node?.attrs;
+  if (!a || !(a.sheet === "1" || a.sheet === "true")) return undefined;
+  const flag = (v: string | undefined, dflt: boolean) => (v === undefined ? dflt : v === "1" || v === "true");
+  const allow: ProtectionAllow = { ...DEFAULT_ALLOW };
+  for (const [attr, name, dflt] of PROTECTION_FLAGS) allow[name] = !flag(a[attr], dflt);
+  const p: Protection = { allow };
+  if (a.hashValue && a.saltValue && a.algorithmName) p.hash = { algorithm: a.algorithmName, value: a.hashValue, salt: a.saltValue, spin: Number(a.spinCount ?? 0) };
+  else if (a.password) p.legacy = a.password.toUpperCase();
+  return p;
+}
+
+function protectionXml(p: Protection): string {
+  let attrs = "";
+  if (p.hash) attrs += ` algorithmName="${escapeXml(p.hash.algorithm)}" hashValue="${escapeXml(p.hash.value)}" saltValue="${escapeXml(p.hash.salt)}" spinCount="${p.hash.spin}"`;
+  else if (p.legacy) attrs += ` password="${escapeXml(p.legacy)}"`;
+  attrs += ' sheet="1"';
+  for (const [attr, name, dflt] of PROTECTION_FLAGS) {
+    const prot = !p.allow[name];
+    if (attr === "objects") attrs += ` objects="${prot ? 1 : 0}" scenarios="1"`;
+    else if (prot !== dflt) attrs += ` ${attr}="${prot ? 1 : 0}"`;
+  }
+  return `<sheetProtection${attrs}/>`;
+}

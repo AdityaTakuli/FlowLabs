@@ -8,7 +8,7 @@ import { FUNCTIONS } from "../engine/functions";
 import { helpFor } from "../engine/help";
 import { parse, ParseError, refText, shiftFormula, tokenize } from "../engine/parser";
 import { formatValue } from "../engine/format";
-import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, type Sheet, type SheetJSON, type SlicerDef, type Workbook } from "../engine/workbook";
+import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, ProtectedError, type Sheet, type SheetJSON, type SlicerDef, type Workbook } from "../engine/workbook";
 import { useApp } from "../../context";
 import { Icon } from "../../components/Icon";
 import { useAiTarget } from "../../components/AiPanel";
@@ -23,6 +23,11 @@ import { insertPicture, loadPicture, PictureLayer } from "./pictures";
 import { outlineAt } from "./outline";
 import { groupLines, setCollapsed, showLevel, ungroupLines } from "../engine/outline";
 import { removeSlicer } from "../engine/slicers";
+import { addTrace, traceArrows, type Trace } from "../engine/audit";
+import { copyFormats, paintFormats, type FormatClip } from "../engine/painter";
+import { nextUnlocked } from "../engine/protect";
+import { startUnprotect, WatchWindow } from "./tools";
+import type { TraceCommand } from "./Toolbar";
 import { applyBorders, lastFormat } from "./commands";
 import { applyFilter, checkValidation, flashFill, invalidCells, listItems, pivotAt, region, toggleFilter, validationAt } from "../engine/features";
 import { freshTableNames, parseInput, renameTableRefs, type PivotDef } from "../engine/workbook";
@@ -102,6 +107,11 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
   const [pictureSelected, setPictureSelected] = useState<string | null>(null);
   const pictureInput = useRef<HTMLInputElement>(null);
   const [invalid, setInvalid] = useState<{ row: number; col: number }[] | null>(null);
+  /** Format Painter: the formats it carries, and whether it stays on after a paint (double-click). */
+  const [painter, setPainter] = useState<{ clip: FormatClip; sticky: boolean } | null>(null);
+  /** Tracer arrows, and the workbook version they were drawn for (any change clears them, as in Excel). */
+  const [traces, setTraces] = useState<{ list: Trace[]; version: number }>({ list: [], version: -1 });
+  const [watchOpen, setWatchOpen] = useState(false);
   const [headless, setHeadless] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const [, setVersion] = useState(0);
@@ -182,6 +192,8 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
     showFormulas,
     found,
     invalid: invalid ?? undefined,
+    arrows: traces.list.length && traces.version === wb.version ? traceArrows(wb, traces.list) : undefined,
+    painting: painter && painter.clip.sheet === sheet.uid ? painter.clip.area : null,
   };
   const state = useRef({ overlay, layout, sheet, zoom });
   state.current = { overlay, layout, sheet, zoom };
@@ -214,7 +226,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
 
   // marching ants around what was copied
   useEffect(() => {
-    if (!copied) return;
+    if (!copied && !painter) return;
     let frame = 0;
     const tick = () => {
       ants.current = (ants.current + 0.4) % 18;
@@ -223,7 +235,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [copied, paint]);
+  }, [copied, painter, paint]);
 
   useEffect(() => {
     const el = wrap.current;
@@ -378,8 +390,21 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
   });
 
   // ------------------------------------------------------------------------ editing
+  /** On a protected sheet, a locked cell says so instead of opening for editing. */
+  const editable = (row: number, col: number): boolean => {
+    if (wb.canEdit(sheet, row, col)) return true;
+    notify(new ProtectedError(sheet, "the cell is locked").message, "error");
+    return false;
+  };
+  /** Whether a protected sheet lets people select this cell. */
+  const selectable = (row: number, col: number): boolean => {
+    const p = sheet.protection;
+    return !p || (p.allow.selectUnlocked && (p.allow.selectLocked || !wb.isLocked(sheet, row, col)));
+  };
+
   const startEdit = (text: string, mode: Edit["mode"], from: Edit["from"] = "cell") => {
     const { row, col } = sel.active;
+    if (!editable(row, col)) return;
     setEdit({ row, col, text, mode, from, point: null, caret: text.length });
     setAc({ index: 0, touched: false });
     requestAnimationFrame(() => {
@@ -428,13 +453,18 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
         if (style === "info") notify(problem, "info");
       }
     }
-    wb.transact(`Edit ${cellName(row, col)}`, () => {
-      if (everywhere) {
-        for (const a of sel.ranges)
-          for (let r = a.r1; r <= Math.min(a.r2, a.r1 + 100_000); r++)
-            for (let c = a.c1; c <= Math.min(a.c2, a.c1 + 1000); c++) wb.setInput(sheet, r, c, text.startsWith("=") ? "=" + shiftFormula(text.slice(1), r - row, c - col) : text);
-      } else wb.setInput(sheet, row, col, text);
-    });
+    try {
+      wb.transact(`Edit ${cellName(row, col)}`, () => {
+        if (everywhere) {
+          for (const a of sel.ranges)
+            for (let r = a.r1; r <= Math.min(a.r2, a.r1 + 100_000); r++)
+              for (let c = a.c1; c <= Math.min(a.c2, a.c1 + 1000); c++) wb.setInput(sheet, r, c, text.startsWith("=") ? "=" + shiftFormula(text.slice(1), r - row, c - col) : text);
+        } else wb.setInput(sheet, row, col, text);
+      });
+    } catch (error) {
+      notify((error as Error).message, "error");
+      return false;
+    }
     setEdit(null);
     if (input.current) input.current.value = "";
     if (move) {
@@ -464,6 +494,10 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
         const startCol = tabStart.current.col;
         tabStart.current = null;
         select(row + 1, startCol);
+      } else if (!everywhere && sheet.protection && move.dc !== 0 && nextUnlocked(wb, sheet, row, col, move.dc < 0)) {
+        // on a protected sheet, Tab goes from one unlocked cell to the next
+        const n = nextUnlocked(wb, sheet, row, col, move.dc < 0)!;
+        select(n.row, n.col);
       } else if (!everywhere) {
         if (move.dc !== 0) {
           if (!tabStart.current || tabStart.current.row !== row) tabStart.current = { row, col };
@@ -694,6 +728,9 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
             "table" in x.source ? [{ ...x, source: { table: tableOf.get(x.source.table.toLowerCase()) ?? x.source.table } }] : uidOf.has(x.source.sheet) ? [{ ...x, source: { ...x.source, sheet: uidOf.get(x.source.sheet)! } }] : [],
           );
           if (slicers.length) wb.setSheetProp(sheetMade, "slicers", slicers);
+          if (json.watches?.length) wb.setSheetProp(sheetMade, "watches", json.watches);
+          // protection last: what comes in before it isn't held back by it
+          if (json.protection) wb.setSheetProp(sheetMade, "protection", json.protection);
         }
         for (const n of incoming.names ?? []) {
           try {
@@ -753,6 +790,16 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
       while (dr && row > 0 && row < MAX_ROWS - 1 && sheet.hiddenRows.has(row)) row += dr;
       while (dc && col > 0 && col < MAX_COLS - 1 && sheet.hiddenCols.has(col)) col += dc;
     }
+    // a protected sheet may keep locked cells from being selected: skip over them
+    if (sheet.protection && !selectable(row, col)) {
+      if (!sheet.protection.allow.selectUnlocked || (!dr && !dc)) return;
+      let steps = 0;
+      while (steps++ < 2000 && row >= 0 && col >= 0 && row < MAX_ROWS && col < MAX_COLS && !selectable(row, col)) {
+        row += Math.sign(dr);
+        col += Math.sign(dc);
+      }
+      if (row < 0 || col < 0 || row >= MAX_ROWS || col >= MAX_COLS || !selectable(row, col)) return;
+    }
     if (row + 50 > rowsNeeded) setExtent((e) => ({ ...e, rows: Math.min(MAX_ROWS, row + 200) }));
     if (col + 20 > colsNeeded) setExtent((e) => ({ ...e, cols: Math.min(MAX_COLS, col + 30) }));
     requestAnimationFrame(() => select(row, col, extend));
@@ -767,6 +814,51 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
     } catch (error) {
       notify((error as Error).message, "error");
     }
+  };
+
+  // ------------------------------------------------------------- Format Painter and tracing
+  const onPainter = (sticky: boolean) => {
+    if (painter && !sticky) return setPainter(null);
+    const area = sel.ranges[sel.ranges.length - 1]!;
+    setPainter({ clip: copyFormats(wb, sheet, area), sticky });
+    focusGrid();
+  };
+
+  const onTrace = (what: TraceCommand) => {
+    const { row, col } = sel.active;
+    if (what === "clear") return setTraces({ list: [], version: -1 });
+    const hasFormula = sheet.cells.get(key(row, col))?.f !== undefined;
+    if (what === "select-precedents" || what === "select-dependents") {
+      const found = what === "select-precedents"
+        ? wb.precedentsOf(sheet, row, col)
+        : wb.dependentsOf(sheet, row, col).map((d) => ({ sheet: d.sheet, area: { r1: d.row, c1: d.col, r2: d.row, c2: d.col } }));
+      if (!found.length) {
+        notify(what === "select-precedents" ? (hasFormula ? "Its formula reads no cells." : "This cell has no formula, so no cells feed it.") : "No formula reads this cell.", "info");
+        return;
+      }
+      // the ones on this sheet; when there are none, the sheet the first one is on (as Excel goes there)
+      const on = found.some((f) => f.sheet === sheet.uid) ? sheet.uid : found[0]!.sheet;
+      const areas = found.filter((f) => f.sheet === on).map((f) => f.area);
+      const first = areas[0]!;
+      const pick = () => {
+        anchor.current = { row: first.r1, col: first.c1 };
+        cursor.current = { row: first.r2, col: first.c2 };
+        const next = { active: { row: first.r1, col: first.c1 }, ranges: areas };
+        setSelState(next);
+        selections.current.set(on, next);
+        reveal(first.r1, first.c1);
+      };
+      if (on !== sheet.uid) {
+        switchSheet(on);
+        requestAnimationFrame(pick);
+      } else pick();
+      return;
+    }
+    const base = traces.version === wb.version ? traces.list : [];
+    const next = addTrace(base, { sheet: sheet.uid, row, col }, what);
+    if (traceArrows(wb, next).length === traceArrows(wb, base).length)
+      notify(what === "precedents" ? (hasFormula ? "No more cells feed this one." : "This cell has no formula, so no cells feed it.") : "No more formulas read this cell.", "info");
+    setTraces({ list: next, version: wb.version });
   };
 
   const onGridKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -916,14 +1008,8 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
           notify(n ? `Flash Fill filled ${n} ${n === 1 ? "cell" : "cells"}.` : "Flash Fill found no pattern. Type one or two examples in the column first, next to the data.", n ? "ok" : "info");
         },
         f3: () => setDialog({ kind: "names" }),
-        "[": () => {
-          const f = sheet.cells.get(key(sel.active.row, sel.active.col))?.f;
-          const ref = f ? tokenize(f).find((t) => t.type === "ref")?.ref : undefined;
-          if (!ref) return;
-          const target = ref.sheet ? wb.sheetByName(ref.sheet) : sheet;
-          if (target && target.uid !== sheet.uid) switchSheet(target.uid);
-          requestAnimationFrame(() => selectArea(normal(ref)));
-        },
+        "[": () => onTrace("select-precedents"),
+        "]": () => onTrace("select-dependents"),
         p: () => print(),
         s: () => onSave?.(),
         o: () => fileInput.current?.click(),
@@ -982,6 +1068,13 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
     const area = sel.ranges[sel.ranges.length - 1]!;
     const key2 = k.length === 1 ? k.toLowerCase() : k;
     const handled = (): boolean => {
+      if (k === "Tab" && sheet.protection && !(sel.ranges.length === 1 && (area.r1 !== area.r2 || area.c1 !== area.c2))) {
+        const n = nextUnlocked(wb, sheet, a.row, a.col, sh);
+        if (n) {
+          select(n.row, n.col);
+          return true;
+        }
+      }
       if (k === "Enter" || k === "Tab") {
         const multi = sel.ranges.length === 1 && (area.r1 !== area.r2 || area.c1 !== area.c2);
         const dr = k === "Enter" ? (sh ? -1 : 1) : 0;
@@ -1015,6 +1108,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
         return true;
       }
       if (k === "Backspace") {
+        if (!editable(a.row, a.col)) return true;
         run(() => wb.transact("Clear", () => wb.clear(sheet, { r1: a.row, c1: a.col, r2: a.row, c2: a.col }, "contents")));
         startEdit("", "enter");
         return true;
@@ -1023,6 +1117,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
         setCopied(null);
         clipboardMemory.set(null);
         setFound(null);
+        setPainter(null);
         return true;
       }
       if (k === "Home") {
@@ -1204,6 +1299,10 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
     const text = e.currentTarget.value;
     if (!text) return;
     const { row, col } = sel.active;
+    if (!editable(row, col)) {
+      e.currentTarget.value = "";
+      return;
+    }
     setEdit({ row, col, text, mode: "enter", from: "cell", point: null, caret: e.currentTarget.selectionStart });
     setAc({ index: 0, touched: false });
   };
@@ -1329,6 +1428,11 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
       }
     }
     tabStart.current = null;
+    if (!selectable(h.row, h.col)) {
+      drag.current = null;
+      focusGrid();
+      return;
+    }
     if (e.shiftKey) select(h.row, h.col, true);
     else select(h.row, h.col, false, e.ctrlKey || e.metaKey);
     drag.current = { kind: "select", start: { row: h.row, col: h.col }, add: e.ctrlKey || e.metaKey };
@@ -1428,6 +1532,17 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
       autoScroll.current = null;
     }
     if (!d) return;
+    if (d.kind === "select" && painter) {
+      // Format Painter: paint what was just selected
+      const latest = selections.current.get(sheetUid) ?? sel;
+      const target = latest.ranges[latest.ranges.length - 1]!;
+      run(() => {
+        const painted = paintFormats(wb, sheet, target, painter.clip);
+        selectArea(painted, latest.active);
+      });
+      if (!painter.sticky) setPainter(null);
+      return;
+    }
     const { x, y } = local(e);
     if (d.kind === "col" || d.kind === "row") {
       const delta = ((d.kind === "col" ? x : y) - d.origin!) / zoom;
@@ -1540,7 +1655,9 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
   const activeMerge = mergeAt(active.row, active.col);
   const editRect = edit ? cellRect(layout, edit.row, edit.col, scroll.current.x, scroll.current.y, activeMerge && edit.row === activeMerge.r1 && edit.col === activeMerge.c1 ? activeMerge.r2 - activeMerge.r1 + 1 : 1, activeMerge && edit.row === activeMerge.r1 && edit.col === activeMerge.c1 ? activeMerge.c2 - activeMerge.c1 + 1 : 1) : cellRect(layout, active.row, active.col, scroll.current.x, scroll.current.y);
   const editStyle = wb.style(sheet.cells.get(key(edit?.row ?? active.row, edit?.col ?? active.col))?.s);
-  const barText = edit ? edit.text : wb.editText(sheet, active.row, active.col);
+  const activeStyle = wb.style(sheet.cells.get(key(active.row, active.col))?.s);
+  const barHidden = Boolean(sheet.protection && activeStyle.hideFormula);
+  const barText = edit ? edit.text : barHidden ? "" : wb.editText(sheet, active.row, active.col);
   const status = !edit ? statusOf(wb, sheet, sel) : null;
   const lastArea = sel.ranges[sel.ranges.length - 1]!;
   const dragging = drag.current?.kind === "select" && (lastArea.r1 !== lastArea.r2 || lastArea.c1 !== lastArea.c2);
@@ -1623,6 +1740,13 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
         </div>
       )}
       {!headless && <Toolbar
+        painter={painter ? (painter.sticky ? "sticky" : "once") : "off"}
+        onPainter={onPainter}
+        onTrace={onTrace}
+        tracing={traces.list.length > 0 && traces.version === wb.version}
+        watchOpen={watchOpen}
+        onWatch={() => setWatchOpen((v) => !v)}
+        onUnprotect={() => startUnprotect(wb, sheet, () => setDialog({ kind: "protect" }), notify)}
         onData={(d) => (d.kind === "picture" ? pictureInput.current?.click() : setData(d))}
         onFilter={() => run(() => toggleFilter(wb, sheet, sheet.filter ? sheet.filter.area : region(wb, sheet, active.row, active.col)))}
         onFlashFill={() => {
@@ -1687,9 +1811,11 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
             rows={1}
             spellCheck={false}
             aria-label="Formula bar"
+            readOnly={!edit && !wb.canEdit(sheet, active.row, active.col)}
             onFocus={() => {
+              if (!edit && !wb.canEdit(sheet, active.row, active.col)) return;
               if (!edit) {
-                const text = wb.editText(sheet, active.row, active.col);
+                const text = barHidden ? "" : wb.editText(sheet, active.row, active.col);
                 setEdit({ row: active.row, col: active.col, text, mode: "edit", from: "bar", point: null, caret: text.length });
               } else if (edit.from !== "bar") setEdit({ ...edit, from: "bar", mode: "edit" });
             }}
@@ -1726,7 +1852,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
       </div>
 
       <div className="sheet-body">
-      <div className="sheet-grid" ref={wrap}>
+      <div className={`sheet-grid ${painter ? "painting" : ""}`} ref={wrap}>
         <canvas ref={canvas} className="sheet-canvas" />
         <div
           ref={scroller}
@@ -1806,6 +1932,20 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
         return <PivotPanel wb={wb} sheet={sheet} pivot={p} onClose={() => setPanelClosed(p.id)} run={run} />;
       })()}
       </div>
+      {watchOpen && (
+        <WatchWindow
+          wb={wb}
+          sheet={sheet}
+          sel={sel}
+          run={run}
+          onClose={() => { setWatchOpen(false); focusGrid(); }}
+          onGo={(uid, row, col) => {
+            if (uid !== sheet.uid) switchSheet(uid);
+            requestAnimationFrame(() => select(row, col));
+            focusGrid();
+          }}
+        />
+      )}
 
       <div className="sheet-foot">
         <div className="sheet-tabs" role="tablist" aria-label="Sheets">
@@ -1868,7 +2008,10 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
                   }}
                 />
               ) : (
-                s.name
+                <>
+                  {s.protection && <span className="sheet-tab-lock" title="Protected"><Icon name="lock" size={11} /></span>}
+                  {s.name}
+                </>
               )}
             </div>
           ))}
@@ -1918,6 +2061,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
           onPaste={(mode) => void pasteFromMenu(mode)}
           onRename={(uid) => setRenaming(uid)}
           onSwitch={switchSheet}
+          onUnprotect={() => startUnprotect(wb, sheet, () => setDialog({ kind: "protect" }), notify)}
           run={run}
         />
       )}
@@ -1945,6 +2089,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
           run={run}
           notify={notify}
           onSwitch={switchSheet}
+          onSelectArea={(a) => selectArea(a, { row: a.r1, col: a.c1 })}
           onPivot={(target: Sheet, p: PivotDef) => {
             setPanelClosed(null);
             requestAnimationFrame(() => {
@@ -1987,6 +2132,7 @@ export const Spreadsheet = memo(function Spreadsheet({ wb, extra, onSaveDataset,
             startEdit(edit ? edit.text + name + "(" : text, "edit", edit?.from ?? "cell");
           }}
           run={run}
+          notify={notify}
         />
       )}
     </div>

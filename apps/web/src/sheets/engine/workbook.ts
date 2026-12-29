@@ -36,7 +36,10 @@ export interface Style {
   right?: BorderEdge;
   /** Text typed with a leading apostrophe stays text. */
   quote?: boolean;
-  locked?: boolean;
+  /** Not locked: people can still change it when the sheet is protected (cells are locked by default). */
+  unlocked?: boolean;
+  /** Its formula is hidden from the formula bar while the sheet is protected. */
+  hideFormula?: boolean;
 }
 
 // ------------------------------------------------------------------------------------- cells
@@ -97,6 +100,74 @@ export interface Sheet {
   colLevels: Map<number, number>;
   collapsedRows: Set<number>;
   collapsedCols: Set<number>;
+  /** Review → Protect sheet: locked cells can't change, and only what `allow` lists can be done. */
+  protection?: Protection;
+  /** Cells shown in the Watch Window. */
+  watches: { row: number; col: number }[];
+}
+
+/** What people may still do on a protected sheet (Excel's Protect Sheet check boxes). */
+export interface ProtectionAllow {
+  selectLocked: boolean;
+  selectUnlocked: boolean;
+  formatCells: boolean;
+  formatColumns: boolean;
+  formatRows: boolean;
+  insertColumns: boolean;
+  insertRows: boolean;
+  insertLinks: boolean;
+  deleteColumns: boolean;
+  deleteRows: boolean;
+  sort: boolean;
+  autoFilter: boolean;
+  pivotTables: boolean;
+  objects: boolean;
+}
+export interface Protection {
+  allow: ProtectionAllow;
+  /** The password's hash, as Excel keeps it (SHA-512 with a salt, hashed `spin` times). */
+  hash?: { algorithm: string; value: string; salt: string; spin: number };
+  /** The old 16-bit hash (4 hex digits) some files still use. */
+  legacy?: string;
+}
+export const DEFAULT_ALLOW: ProtectionAllow = {
+  selectLocked: true, selectUnlocked: true, formatCells: false, formatColumns: false, formatRows: false, insertColumns: false, insertRows: false,
+  insertLinks: false, deleteColumns: false, deleteRows: false, sort: false, autoFilter: false, pivotTables: false, objects: false,
+};
+
+/** What each protection option lets people do, in words. */
+export const ALLOW_LABELS: Record<keyof ProtectionAllow, string> = {
+  selectLocked: "Select locked cells", selectUnlocked: "Select unlocked cells", formatCells: "Format cells", formatColumns: "Format columns", formatRows: "Format rows",
+  insertColumns: "Insert columns", insertRows: "Insert rows", insertLinks: "Insert links", deleteColumns: "Delete columns", deleteRows: "Delete rows",
+  sort: "Sort", autoFilter: "Use AutoFilter", pivotTables: "Use PivotTables", objects: "Edit charts, pictures and slicers",
+};
+
+/** Changing something a sheet's protection doesn't allow. */
+export class ProtectedError extends Error {
+  /** `why`: "the cell is locked", or what isn't allowed ("inserting rows"). */
+  constructor(sheet: Sheet, why: string) {
+    super(`“${sheet.name}” is protected, and ${why}. To change it, unprotect the sheet: right-click its tab, then Unprotect sheet.`);
+  }
+}
+const NOT_ALLOWED: Record<keyof ProtectionAllow, string> = {
+  selectLocked: "selecting locked cells isn't allowed", selectUnlocked: "selecting cells isn't allowed", formatCells: "formatting cells isn't allowed",
+  formatColumns: "formatting columns isn't allowed", formatRows: "formatting rows isn't allowed", insertColumns: "inserting columns isn't allowed",
+  insertRows: "inserting rows isn't allowed", insertLinks: "inserting links isn't allowed", deleteColumns: "deleting columns isn't allowed", deleteRows: "deleting rows isn't allowed",
+  sort: "sorting isn't allowed", autoFilter: "filtering isn't allowed", pivotTables: "changing PivotTables isn't allowed", objects: "changing charts, pictures and slicers isn't allowed",
+};
+
+/** Sheet properties a protected sheet keeps, and what (if anything) lets people change them. */
+const GUARDED: Partial<Record<keyof Sheet, keyof ProtectionAllow | null>> = {
+  colWidths: "formatColumns", hiddenCols: "formatColumns", rowHeights: "formatRows", hiddenRows: "formatRows",
+  filter: "autoFilter", filterHidden: "autoFilter", charts: "objects", pictures: "objects", slicers: "objects", pivots: "pivotTables",
+  merges: null, tables: null, validations: null, conditionals: null, sparklines: null, rowLevels: null, colLevels: null, collapsedRows: null, collapsedCols: null,
+};
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a instanceof Set && b instanceof Set) return a.size === b.size && [...a].every((x) => b.has(x));
+  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && b.get(k) === v);
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 export interface FilterSpec {
@@ -303,7 +374,7 @@ function newSheet(uid: number, name: string): Sheet {
     uid, name, cells: new Map(), colWidths: new Map(), rowHeights: new Map(), hiddenRows: new Set(), hiddenCols: new Set(), freezeRows: 0, freezeCols: 0,
     merges: [], showGrid: true, spills: new Map(), spillOf: new Map(), blocked: new Map(), rows: 0, cols: 0, boundsStale: false,
     filterHidden: new Set(), tables: [], validations: [], conditionals: [], charts: [], pivots: [], sparklines: [], slicers: [], pictures: [],
-    rowLevels: new Map(), colLevels: new Map(), collapsedRows: new Set(), collapsedCols: new Set(),
+    rowLevels: new Map(), colLevels: new Map(), collapsedRows: new Set(), collapsedCols: new Set(), watches: [],
   };
 }
 
@@ -508,12 +579,18 @@ export class Workbook {
     this.batch = [];
     this.batchLabel = label;
     let out: T;
+    let failed = false;
     try {
       out = fn();
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
       const steps = this.batch;
       this.batch = null;
-      if (steps.length) {
+      // a step that fails changes nothing: what it had done is undone
+      if (failed) for (let i = steps.length - 1; i >= 0; i--) steps[i]!.undo();
+      else if (steps.length) {
         this.undoStack.push({
           label: this.batchLabel,
           undo: () => {
@@ -571,6 +648,7 @@ export class Workbook {
     const snapshot = (c: Cell | null): Cell | null => (c ? { v: c.f !== undefined ? null : c.v, f: c.f, s: c.s, note: c.note, link: c.link } : null);
     const was = snapshot(before);
     const now = snapshot(next);
+    if (sheet.protection && !this.unguarded) this.guardCell(sheet, was, now);
     const apply = (c: Cell | null) => this.rawPut(sheet, k, c ? { ...c } : null);
     apply(now);
     this.record({ label: "", undo: () => apply(was), redo: () => apply(now) });
@@ -667,8 +745,56 @@ export class Workbook {
     this.putCell(sheet, row, col, { ...(cell ?? { v: null }), v: cell?.f !== undefined ? null : (cell?.v ?? null), note: note || undefined });
   }
 
+  // ------------------------------------------------------------------------- protection
+
+  private unguarded = 0;
+
+  /** Run changes the program makes for people (a PivotTable they may refresh, say) past the sheet's protection. */
+  unprotected<T>(fn: () => T): T {
+    this.unguarded++;
+    try {
+      return fn();
+    } finally {
+      this.unguarded--;
+    }
+  }
+
+  /** Whether a cell is locked: on a protected sheet, people can't change it. */
+  isLocked(sheet: Sheet, row: number, col: number): boolean {
+    return !this.style(sheet.cells.get(key(row, col))?.s).unlocked;
+  }
+
+  /** Whether people may change this cell's content now. */
+  canEdit(sheet: Sheet, row: number, col: number): boolean {
+    return !sheet.protection || !this.isLocked(sheet, row, col);
+  }
+
+  /** Throws unless the sheet's protection allows this (or the sheet isn't protected); null: nothing allows it. */
+  guard(sheet: Sheet, what: keyof ProtectionAllow | null) {
+    if (!sheet.protection || this.unguarded) return;
+    if (what === null) throw new ProtectedError(sheet, "this can't change while it is");
+    if (!sheet.protection.allow[what]) throw new ProtectedError(sheet, NOT_ALLOWED[what]);
+  }
+
+  private guardCell(sheet: Sheet, was: Cell | null, now: Cell | null) {
+    const content = (c: Cell | null) => (c ? [c.f ?? null, c.f !== undefined ? null : c.v instanceof CellError ? c.v.code : c.v, c.note ?? null, c.link ?? null] : [null, null, null, null]);
+    const a = content(was);
+    const b = content(now);
+    const changed = a.some((x, i) => x !== b[i]);
+    const before = this.style(was?.s);
+    if (changed && !before.unlocked) throw new ProtectedError(sheet, "the cell is locked");
+    if ((was?.s ?? 0) === (now?.s ?? 0)) return;
+    // locking and hiding never change while the sheet is protected, even where formatting may:
+    // unlocking a cell would undo the protection
+    const after = this.style(now?.s);
+    if (Boolean(before.unlocked) !== Boolean(after.unlocked) || Boolean(before.hideFormula) !== Boolean(after.hideFormula)) throw new ProtectedError(sheet, "cells can't be locked, unlocked or hidden while it is");
+    // typing may set a number format; formatting on its own needs "Format cells"
+    if (!changed && !sheet.protection!.allow.formatCells) throw new ProtectedError(sheet, NOT_ALLOWED.formatCells);
+  }
+
   /** Change a sheet property (widths, freeze, merges…) with undo. */
   setSheetProp<K extends keyof Sheet>(sheet: Sheet, prop: K, value: Sheet[K]) {
+    if (sheet.protection && !this.unguarded && prop in GUARDED && !sameValue(sheet[prop], value)) this.guard(sheet, GUARDED[prop] ?? null);
     const copy = (v: Sheet[K]): Sheet[K] => (v instanceof Map ? (new Map(v) as Sheet[K]) : v instanceof Set ? (new Set(v) as Sheet[K]) : Array.isArray(v) ? ([...v] as Sheet[K]) : v);
     const before = copy(sheet[prop]);
     const after = copy(value);
@@ -804,20 +930,33 @@ export class Workbook {
 
   /** Insert (count > 0) or delete (count < 0) rows or columns at `at`, moving cells and references. */
   shift(sheet: Sheet, axis: "rows" | "cols", at: number, count: number) {
-    if (!count) return;
+    if (count) this.shiftMany(sheet, axis, [{ at, count }]);
+  }
+
+  /**
+   * Several inserts, or several deletes, in one go (Subtotal adds a row under each of a thousand
+   * groups): each `at` counts in the sheet as it is now. One pass over the cells and formulas, and
+   * one undo step, where that many `shift` calls would copy the whole workbook each time.
+   */
+  shiftMany(sheet: Sheet, axis: "rows" | "cols", steps: { at: number; count: number }[]) {
+    const map = new IndexMap(steps);
+    if (map.empty) return;
     const rows = axis === "rows";
     const limit = rows ? MAX_ROWS : MAX_COLS;
-    if (count > 0) {
-      const { rows: used, cols: usedCols } = this.bounds(sheet);
-      if ((rows ? used : usedCols) + count > limit) throw new Error(`There is no room: the sheet would pass ${rows ? "row " + limit.toLocaleString() : "column " + colName(limit - 1)}.`);
+    if (sheet.protection && !this.unguarded) {
+      this.guard(sheet, map.inserts ? (rows ? "insertRows" : "insertColumns") : rows ? "deleteRows" : "deleteColumns");
+      // deleting takes locked cells with it, which protection keeps
+      if (!map.inserts)
+        for (const [k, cell] of sheet.cells)
+          if (map.index(rows ? keyRow(k) : keyCol(k)) === null && (cell.v !== null || cell.f !== undefined) && !this.style(cell.s).unlocked) throw new ProtectedError(sheet, `${rows ? "the rows" : "the columns"} have locked cells`);
     }
+    if (map.inserts) {
+      const { rows: used, cols: usedCols } = this.bounds(sheet);
+      if ((rows ? used : usedCols) + map.total > limit) throw new Error(`There is no room: the sheet would pass ${rows ? "row " + limit.toLocaleString() : "column " + colName(limit - 1)}.`);
+    }
+    const shiftArea = (area: Area) => mapArea(area, rows, map);
     this.structural(() => {
-      const moveIndex = (i: number): number | null => {
-        if (count > 0) return i >= at ? i + count : i;
-        const gone = -count;
-        if (i >= at && i < at + gone) return null;
-        return i >= at + gone ? i - gone : i;
-      };
+      const moveIndex = (i: number): number | null => map.index(i);
       const cells = new Map<number, Cell>();
       for (const [k, cell] of sheet.cells) {
         const r = keyRow(k);
@@ -855,8 +994,11 @@ export class Workbook {
       for (const i of collapsed) {
         const m = moveIndex(i);
         if (m !== null) nextCollapsed.add(m);
-        // a collapsed group's summary row was deleted: the row after the group is its summary now
-        else if ((nextLevels.get(at - 1) ?? 0) > 0) nextCollapsed.add(at);
+        else {
+          // a collapsed group's summary row was deleted: the row after the group is its summary now
+          const after = map.lo(i);
+          if ((nextLevels.get(after - 1) ?? 0) > 0) nextCollapsed.add(after);
+        }
       }
       if (rows) {
         sheet.rowLevels = nextLevels;
@@ -865,17 +1007,21 @@ export class Workbook {
         sheet.colLevels = nextLevels;
         sheet.collapsedCols = nextCollapsed;
       }
+      sheet.watches = sheet.watches.flatMap((w) => {
+        const m = moveIndex(rows ? w.row : w.col);
+        return m === null ? [] : [rows ? { row: m, col: w.col } : { row: w.row, col: m }];
+      });
       sheet.merges = sheet.merges.flatMap((m) => {
-        const area = shiftArea(m, rows, at, count);
+        const area = shiftArea(m);
         return area && (area.r1 !== area.r2 || area.c1 !== area.c2) ? [area] : [];
       });
       // filters, tables, rules and charts follow their cells
       const move = <T extends { area: Area }>(list: T[]): T[] => list.flatMap((x) => {
-        const area = shiftArea(x.area, rows, at, count);
+        const area = shiftArea(x.area);
         return area ? [{ ...x, area }] : [];
       });
       if (sheet.filter) {
-        const area = shiftArea(sheet.filter.area, rows, at, count);
+        const area = shiftArea(sheet.filter.area);
         if (!area) sheet.filter = undefined;
         else {
           const columns: Record<number, FilterSpec> = {};
@@ -899,7 +1045,7 @@ export class Workbook {
       for (const other of this.sheets)
         other.charts = other.charts.flatMap((ch) => {
           if ((ch.sheet ?? other.uid) !== sheet.uid) return [ch];
-          const area = shiftArea(ch.data, rows, at, count);
+          const area = shiftArea(ch.data);
           return area ? [{ ...ch, data: area }] : [];
         });
       // sparklines follow their cells, and their data (which may be on another sheet)
@@ -910,13 +1056,13 @@ export class Workbook {
           const items = g.items.flatMap((it) => {
             let { row, col } = it;
             if (own) {
-              const at2 = shiftArea({ r1: row, c1: col, r2: row, c2: col }, rows, at, count);
+              const at2 = shiftArea({ r1: row, c1: col, r2: row, c2: col });
               if (!at2) return [];
               row = at2.r1;
               col = at2.c1;
             }
             if ((it.sheet ?? other.uid) !== sheet.uid) return [{ ...it, row, col }];
-            const data = shiftArea(it.data, rows, at, count);
+            const data = shiftArea(it.data);
             return data ? [{ ...it, row, col, data }] : [];
           });
           return items.length ? [{ ...g, items }] : [];
@@ -926,12 +1072,12 @@ export class Workbook {
       sheet.pivots = sheet.pivots.flatMap((p) => {
         const r = rows ? moveIndex(p.row) : p.row;
         const c = rows ? p.col : moveIndex(p.col);
-        return r === null || c === null ? [] : [{ ...p, row: r, col: c, output: p.output ? (shiftArea(p.output, rows, at, count) ?? undefined) : undefined }];
+        return r === null || c === null ? [] : [{ ...p, row: r, col: c, output: p.output ? (shiftArea(p.output) ?? undefined) : undefined }];
       });
       for (const other of this.sheets)
         for (const p of other.pivots)
           if (p.source.sheet === sheet.uid) {
-            const area = shiftArea(p.source.area, rows, at, count);
+            const area = shiftArea(p.source.area);
             if (area) p.source = { ...p.source, area };
           }
       const target = sheet.name.toLowerCase();
@@ -940,7 +1086,7 @@ export class Workbook {
         if (!onSheet) return ref;
         if (rows && ref.kind === "cols") return ref;
         if (!rows && ref.kind === "rows") return ref;
-        const area = shiftArea({ r1: ref.r1, c1: ref.c1, r2: ref.r2, c2: ref.c2 }, rows, at, count);
+        const area = shiftArea({ r1: ref.r1, c1: ref.c1, r2: ref.r2, c2: ref.c2 });
         if (!area) return null;
         return { ...ref, ...area };
       });
@@ -1116,6 +1262,31 @@ export class Workbook {
       }
       s.boundsStale = true;
     }
+  }
+
+  /** What a cell's formula reads (Formulas → Trace Precedents): areas, on this sheet or another. */
+  precedentsOf(sheet: Sheet, row: number, col: number): { sheet: number; area: Area }[] {
+    const cell = sheet.cells.get(key(row, col));
+    if (cell?.f === undefined) return [];
+    const g = gk(sheet.uid, key(row, col));
+    if (!this.deps.has(g)) {
+      if (cell.tree === undefined) cell.tree = this.parseFormula(cell.f);
+      if (!(cell.tree instanceof ParseError)) this.link(g, cell);
+    }
+    const seen = new Set<string>();
+    return (this.deps.get(g) ?? []).filter((d) => {
+      const id = `${d.sheet}:${d.area.r1}:${d.area.c1}:${d.area.r2}:${d.area.c2}`;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  }
+
+  /** The formula cells that read a cell (Formulas → Trace Dependents), on any sheet. */
+  dependentsOf(sheet: Sheet, row: number, col: number): { sheet: number; row: number; col: number }[] {
+    const out = new Map<number, { sheet: number; row: number; col: number }>();
+    this.dependents(gk(sheet.uid, key(row, col)), (d) => out.set(d, { sheet: gSheet(d), row: keyRow(gKey(d)), col: keyCol(gKey(d)) }));
+    return [...out.values()];
   }
 
   /** Formulas that read a cell. */
@@ -1482,6 +1653,7 @@ export class Workbook {
       pictures: sheet.pictures.length ? sheet.pictures : undefined,
       rowLevels: sheet.rowLevels.size ? [...sheet.rowLevels] : undefined, colLevels: sheet.colLevels.size ? [...sheet.colLevels] : undefined,
       collapsedRows: sheet.collapsedRows.size ? [...sheet.collapsedRows] : undefined, collapsedCols: sheet.collapsedCols.size ? [...sheet.collapsedCols] : undefined,
+      protection: sheet.protection, watches: sheet.watches.length ? sheet.watches : undefined,
     };
   }
 
@@ -1520,6 +1692,8 @@ export class Workbook {
     sheet.colLevels = new Map(data.colLevels ?? []);
     sheet.collapsedRows = new Set(data.collapsedRows ?? []);
     sheet.collapsedCols = new Set(data.collapsedCols ?? []);
+    sheet.protection = data.protection ? { ...data.protection, allow: { ...DEFAULT_ALLOW, ...data.protection.allow } } : undefined;
+    sheet.watches = data.watches ?? [];
     sheet.boundsStale = true;
     return sheet;
   }
@@ -1570,24 +1744,101 @@ function nowSerialLocal(d: Date): number {
 }
 
 /** A reference area moved by inserting (count > 0) or deleting rows or columns; null when deleted. */
-function shiftArea(area: Area, rows: boolean, at: number, count: number): Area | null {
-  const lo = rows ? area.r1 : area.c1;
-  const hi = rows ? area.r2 : area.c2;
-  let nlo = lo;
-  let nhi = hi;
-  if (count > 0) {
-    if (lo >= at) nlo += count;
-    if (hi >= at) nhi += count;
-  } else {
-    const gone = -count;
-    const end = at + gone - 1;
-    if (lo >= at && hi <= end) return null;
-    if (lo > end) nlo -= gone;
-    else if (lo >= at) nlo = at;
-    if (hi > end) nhi -= gone;
-    else if (hi >= at) nhi = at - 1;
-    if (nhi < nlo) return null;
+/**
+ * Where rows (or columns) go when some are inserted, or some deleted, at places counted in the
+ * sheet as it was: inserts push down what is at or below them, deletes close up their gap.
+ */
+export class IndexMap {
+  readonly inserts: boolean;
+  readonly empty: boolean;
+  readonly total: number;
+  // inserts: positions ascending, with the rows inserted at or above each; deletes: gaps ascending
+  private readonly at: number[] = [];
+  private readonly end: number[] = [];
+  private readonly before: number[] = [];
+
+  constructor(steps: { at: number; count: number }[]) {
+    const list = steps.filter((x) => x.count !== 0);
+    this.empty = !list.length;
+    this.inserts = list.every((x) => x.count > 0);
+    if (!this.inserts && list.some((x) => x.count > 0)) throw new Error("Insert and delete rows in separate steps.");
+    this.total = 0;
+    if (this.inserts) {
+      // inserts at the same place add up
+      const by = new Map<number, number>();
+      for (const x of list) by.set(x.at, (by.get(x.at) ?? 0) + x.count);
+      for (const a of [...by.keys()].sort((p, q) => p - q)) {
+        this.total += by.get(a)!;
+        this.at.push(a);
+        this.before.push(this.total);
+      }
+    } else {
+      // gaps that touch or overlap join up
+      const gaps = list.map((x) => [x.at, x.at - x.count - 1] as [number, number]).sort((p, q) => p[0] - q[0]);
+      for (const [a, e] of gaps) {
+        const n = this.at.length;
+        if (n && a <= this.end[n - 1]! + 1) this.end[n - 1] = Math.max(this.end[n - 1]!, e);
+        else {
+          this.at.push(a);
+          this.end.push(e);
+        }
+      }
+      for (let i = 0; i < this.at.length; i++) {
+        this.total += this.end[i]! - this.at[i]! + 1;
+        this.before.push(this.total);
+      }
+    }
   }
+
+  /** The last step whose start is at or before `i`, or -1. */
+  private find(i: number): number {
+    let lo = 0;
+    let hi = this.at.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.at[mid]! <= i) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  }
+
+  /** Rows deleted above `i` (not counting `i` itself). */
+  private gone(i: number): number {
+    const j = this.find(i);
+    if (j < 0) return 0;
+    const earlier = j ? this.before[j - 1]! : 0;
+    return earlier + Math.min(i, this.end[j]! + 1) - this.at[j]!;
+  }
+
+  /** Where row `i` goes, or null when it is deleted. */
+  index(i: number): number | null {
+    if (this.inserts) {
+      const j = this.find(i);
+      return i + (j < 0 ? 0 : this.before[j]!);
+    }
+    const j = this.find(i);
+    if (j >= 0 && i <= this.end[j]!) return null;
+    return i - this.gone(i);
+  }
+
+  /** The first row of an area that started at `i`. */
+  lo(i: number): number {
+    return this.inserts ? this.index(i)! : i - this.gone(i);
+  }
+
+  /** The last row of an area that ended at `i` (less than lo when the whole area went). */
+  hi(i: number): number {
+    return this.inserts ? this.index(i)! : i - this.gone(i + 1);
+  }
+}
+
+function mapArea(area: Area, rows: boolean, map: IndexMap): Area | null {
+  const nlo = map.lo(rows ? area.r1 : area.c1);
+  let nhi = map.hi(rows ? area.r2 : area.c2);
+  if (nhi < nlo) return null;
   const limit = rows ? MAX_ROWS - 1 : MAX_COLS - 1;
   nhi = Math.min(nhi, limit);
   if (nlo > limit) return null;
@@ -1636,6 +1887,8 @@ export interface SheetJSON {
   colLevels?: [number, number][];
   collapsedRows?: number[];
   collapsedCols?: number[];
+  protection?: Protection;
+  watches?: { row: number; col: number }[];
 }
 export interface WorkbookJSON {
   format: "flowlabs-workbook";

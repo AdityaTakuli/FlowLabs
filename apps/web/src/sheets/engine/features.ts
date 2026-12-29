@@ -6,7 +6,7 @@ import { formatValue } from "./format";
 import { parse, refText, shiftFormula, tokenize } from "./parser";
 import { CellError, compareValues, isMatrix, Matrix, parseNumber, type Scalar } from "./values";
 import { parseDate } from "./dates";
-import type { AutoFilter, ChartDef, FilterSpec, PivotDef, Sheet, Style, TableDef, Validation, Workbook } from "./workbook";
+import { type AutoFilter, type ChartDef, type FilterSpec, type PivotDef, ProtectedError, type Sheet, type Style, type TableDef, type Validation, type Workbook } from "./workbook";
 
 export const uid = () => Math.random().toString(36).slice(2, 10);
 const inArea = (a: Area, r: number, c: number) => r >= a.r1 && r <= a.r2 && c >= a.c1 && c <= a.c2;
@@ -183,6 +183,7 @@ export interface SortKey {
 }
 
 export function sortRange(wb: Workbook, sheet: Sheet, area: Area, keys: SortKey[], header: boolean, leftToRight = false) {
+  wb.guard(sheet, "sort");
   const start = leftToRight ? area.c1 + (header ? 1 : 0) : area.r1 + (header ? 1 : 0);
   const end = leftToRight ? area.c2 : area.r2;
   if (start >= end) return;
@@ -815,6 +816,7 @@ export function structuredArea(wb: Workbook, tableName: string | null, spec: str
 
 /** Typing just under or beside a table makes it grow, as in Excel. */
 export function growTable(wb: Workbook, sheet: Sheet, row: number, col: number) {
+  if (sheet.protection) return; // a protected sheet's tables keep their size, as in Excel
   for (const t of sheet.tables) {
     const a = t.area;
     const below = row === a.r2 + 1 && col >= a.c1 && col <= a.c2 && !t.totals;
@@ -838,7 +840,7 @@ export function growTable(wb: Workbook, sheet: Sheet, row: number, col: number) 
 /** A formula typed into an empty table column fills the whole column (a calculated column). */
 export function fillTableColumn(wb: Workbook, sheet: Sheet, row: number, col: number) {
   const t = tableAt(sheet, row, col);
-  if (!t || row === t.area.r1) return;
+  if (!t || row === t.area.r1 || sheet.protection) return;
   const top = t.area.r1 + 1;
   const bottom = t.totals ? t.area.r2 - 1 : t.area.r2;
   const cell = sheet.cells.get(key(row, col));
@@ -961,7 +963,20 @@ export function buildPivot(wb: Workbook, sheet: Sheet, p: PivotDef): PivotDef {
   }
   const width = Math.max(...out.map((l) => l.length));
   const next: Area = { r1: p.row, c1: p.col, r2: p.row + out.length - 1, c2: p.col + width - 1 };
-  wb.transact("PivotTable", () => {
+  // on a protected sheet, "Use PivotTables" lets people change one (its cells are the program's to
+  // write), but not make a new one, nor let one grow over cells the protection keeps
+  wb.guard(sheet, "pivotTables");
+  if (sheet.protection) {
+    if (!p.output) throw new ProtectedError(sheet, "a new PivotTable can't go on it");
+    const old = p.output;
+    for (let r = next.r1; r <= next.r2; r++)
+      for (let c = next.c1; c <= next.c2; c++) {
+        if (r >= old.r1 && r <= old.r2 && c >= old.c1 && c <= old.c2) continue;
+        const there = sheet.cells.get(key(r, c));
+        if (there && (there.v !== null || there.f !== undefined) && !wb.style(there.s).unlocked) throw new ProtectedError(sheet, "the PivotTable would grow over locked cells");
+      }
+  }
+  wb.transact("PivotTable", () => wb.unprotected(() => {
     if (p.output) wb.clear(sheet, p.output, "all");
     out.forEach((line, i) =>
       line.forEach((c, j) => {
@@ -975,7 +990,7 @@ export function buildPivot(wb: Workbook, sheet: Sheet, p: PivotDef): PivotDef {
     );
     const saved = { ...p, output: next };
     wb.setSheetProp(sheet, "pivots", [...sheet.pivots.filter((x) => x.id !== p.id), saved]);
-  });
+  }));
   return { ...p, output: next };
 }
 

@@ -18,6 +18,7 @@ import type { Selection } from "./render";
 import { SparklineDialog } from "./sparklines";
 import { InsertSlicerDialog, SlicerDialog } from "./slicers";
 import { GoalSeekDialog } from "./whatif";
+import { SubtotalDialog } from "./tools";
 
 // ------------------------------------------------------------------------------ small popovers
 
@@ -194,6 +195,7 @@ export type DataDialog =
   | { kind: "slicer"; slicer?: SlicerDef }
   | { kind: "picture" }
   | { kind: "goalseek" }
+  | { kind: "subtotal" }
   | { kind: "paste" };
 
 interface Props {
@@ -205,7 +207,7 @@ interface Props {
   notify: (m: string, level?: "info" | "ok" | "error") => void;
 }
 
-export function DataDialogs({ dialog, onPaste, onPivot, onSwitch, ...p }: Props & { dialog: DataDialog; onPaste: (mode: PasteMode, skipBlanks: boolean) => void; onPivot: (sheet: Sheet, pivot: PivotDef) => void; onSwitch: (uid: number) => void }) {
+export function DataDialogs({ dialog, onPaste, onPivot, onSwitch, onSelectArea, ...p }: Props & { dialog: DataDialog; onPaste: (mode: PasteMode, skipBlanks: boolean) => void; onPivot: (sheet: Sheet, pivot: PivotDef) => void; onSwitch: (uid: number) => void; onSelectArea: (area: Area) => void }) {
   switch (dialog.kind) {
     case "sort": return <SortDialog {...p} />;
     case "validation": return <ValidationDialog {...p} />;
@@ -219,6 +221,7 @@ export function DataDialogs({ dialog, onPaste, onPivot, onSwitch, ...p }: Props 
     case "sparklines": return <SparklineDialog {...p} edit={dialog.edit} />;
     case "slicer": return dialog.slicer ? <SlicerDialog {...p} slicer={dialog.slicer} /> : <InsertSlicerDialog {...p} />;
     case "goalseek": return <GoalSeekDialog {...p} />;
+    case "subtotal": return <SubtotalDialog {...p} onDone={onSelectArea} />;
     case "picture": return null;
     case "paste": return <PasteSpecial onClose={p.onClose} onPaste={onPaste} />;
   }

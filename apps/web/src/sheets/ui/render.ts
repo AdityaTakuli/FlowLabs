@@ -6,6 +6,7 @@ import type { BorderEdge, Sheet, Sparkline, SparklineGroup, Style, Workbook } fr
 import { conditionalLooks, TABLE_STYLES, validationAt, type CondLook } from "../engine/features";
 import { sparklineIndex, sparklineScale, sparklineShape, sparklineValues } from "../engine/sparklines";
 import { outlineGroups } from "../engine/outline";
+import type { TraceArrow } from "../engine/audit";
 import { cellRect, HEADER_H, HEADER_W, type Layout } from "./layout";
 import { BTN, colButton, colLineY, levelButtons, rowButton, rowLineX } from "./outline";
 
@@ -65,6 +66,10 @@ export interface Overlay {
   found: { row: number; col: number } | null;
   /** Cells whose values break their validation rule (Circle Invalid Data). */
   invalid?: { row: number; col: number }[];
+  /** Formulas → Trace Precedents / Dependents. */
+  arrows?: TraceArrow[];
+  /** Format Painter is on: the copied cells get marching ants. */
+  painting?: Area | null;
 }
 
 /** Where a filter button sits in a header cell (also used to hit-test clicks on it). */
@@ -396,7 +401,7 @@ export function draw(
         let text: string;
         let color: string | undefined;
         let value: unknown;
-        if (overlay.showFormulas && cell?.f !== undefined) {
+        if (overlay.showFormulas && cell?.f !== undefined && !(sheet.protection && st.hideFormula)) {
           text = "=" + cell.f;
           value = text;
         } else {
@@ -529,6 +534,87 @@ export function draw(
     }
     drawFilterButtons(region);
     drawSelection();
+    if (overlay.arrows?.length) drawArrows();
+  }
+
+  /** Tracer arrows: blue from what a formula reads (ranges boxed), red from errors, dashed to and from other sheets. */
+  function drawArrows() {
+    ctx.save();
+    const center = (r: number, c: number) => {
+      const b = rect(r, c);
+      return { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+    };
+    const head = (x1: number, y1: number, x2: number, y2: number) => {
+      const a = Math.atan2(y2 - y1, x2 - x1);
+      const len = 8 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(x2 - len * Math.cos(a - 0.45), y2 - len * Math.sin(a - 0.45));
+      ctx.lineTo(x2 - len * Math.cos(a + 0.45), y2 - len * Math.sin(a + 0.45));
+      ctx.closePath();
+      ctx.fill();
+    };
+    const sheetIcon = (x: number, y: number) => {
+      ctx.save();
+      ctx.setLineDash([]);
+      ctx.fillStyle = theme.bg;
+      ctx.fillRect(x - 9, y - 7, 18, 14);
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x - 8.5, y - 6.5, 17, 13);
+      ctx.beginPath();
+      ctx.moveTo(x - 8.5, y - 2);
+      ctx.lineTo(x + 8.5, y - 2);
+      ctx.moveTo(x - 8.5, y + 2.5);
+      ctx.lineTo(x + 8.5, y + 2.5);
+      ctx.moveTo(x - 2.5, y - 6.5);
+      ctx.lineTo(x - 2.5, y + 6.5);
+      ctx.stroke();
+      ctx.restore();
+    };
+    for (const arrow of overlay.arrows ?? []) {
+      const here = arrow.from.sheet === sheet.uid;
+      const there = arrow.to.sheet === sheet.uid;
+      if (!here && !there) continue;
+      const color = arrow.error ? "#ff3b30" : here && there ? "#0a84ff" : theme.text;
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 1.5;
+      const f = arrow.from.area;
+      let start: { x: number; y: number };
+      let end: { x: number; y: number };
+      if (here && there) {
+        if (f.r1 !== f.r2 || f.c1 !== f.c2) {
+          const box = rect(f.r1, f.c1, f.r2 - f.r1 + 1, f.c2 - f.c1 + 1);
+          ctx.setLineDash([]);
+          ctx.strokeRect(Math.round(box.x) + 1, Math.round(box.y) + 1, Math.round(box.w) - 2, Math.round(box.h) - 2);
+        }
+        start = center(f.r1, f.c1);
+        end = center(arrow.to.row, arrow.to.col);
+        ctx.setLineDash([]);
+      } else if (there) {
+        // from another sheet: an icon up and to the left of the cell
+        end = center(arrow.to.row, arrow.to.col);
+        start = { x: end.x - 56 * zoom, y: end.y - 30 * zoom };
+        ctx.setLineDash([4, 3]);
+        sheetIcon(start.x, start.y);
+      } else {
+        start = center(f.r1, f.c1);
+        end = { x: start.x + 56 * zoom, y: start.y - 30 * zoom };
+        ctx.setLineDash([4, 3]);
+        sheetIcon(end.x, end.y);
+      }
+      if (Math.hypot(end.x - start.x, end.y - start.y) < 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(start.x, start.y);
+      ctx.lineTo(end.x, end.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.arc(start.x, start.y, 3 * zoom, 0, Math.PI * 2);
+      ctx.fill();
+      head(start.x, start.y, end.x, end.y);
+    }
+    ctx.restore();
   }
 
   function drawFilterButtons(region: Region) {
@@ -704,8 +790,9 @@ export function draw(
       ctx.fillRect(rb.x, rb.y, rb.w, rb.h);
       ctx.globalAlpha = 1;
     }
-    if (overlay.copied) {
-      const cb = rect(overlay.copied.r1, overlay.copied.c1, overlay.copied.r2 - overlay.copied.r1 + 1, overlay.copied.c2 - overlay.copied.c1 + 1);
+    for (const ants of [overlay.copied, overlay.painting]) {
+      if (!ants) continue;
+      const cb = rect(ants.r1, ants.c1, ants.r2 - ants.r1 + 1, ants.c2 - ants.c1 + 1);
       ctx.setLineDash([5, 4]);
       ctx.lineDashOffset = -overlay.antsOffset;
       ctx.lineWidth = 2;
