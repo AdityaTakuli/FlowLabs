@@ -52,6 +52,8 @@ jobs:
     # also runs from the Actions tab, where there is no release
     if: ${{ !cancelled() && (needs.release.result == 'success' || needs.release.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
+    # a build takes under 10 minutes; anything stuck fails instead of holding the release for hours
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -72,9 +74,19 @@ jobs:
           cache-dependency-path: apps/web/package-lock.json
       - name: System webview libraries (Linux)
         if: runner.os == 'Linux'
+        # Ubuntu's package mirrors sometimes hang (v0.5.14's build sat here 20 minutes): give each try
+        # a few minutes and try again
+        timeout-minutes: 30
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libgirepository1.0-dev libcairo2-dev gir1.2-webkit2-4.1 libgtk-3-dev pkg-config
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 &&
+               timeout 480 sudo apt-get install -y -o Acquire::Retries=3 -o Acquire::http::Timeout=30 libgirepository1.0-dev libcairo2-dev gir1.2-webkit2-4.1 libgtk-3-dev pkg-config; then
+              exit 0
+            fi
+            echo "apt-get failed or hung (try $attempt of 3); trying again in 20 seconds"
+            sleep 20
+          done
+          exit 1
       - name: Install FlowLabs and build tools
         run: |
           python -m pip install --upgrade pip
